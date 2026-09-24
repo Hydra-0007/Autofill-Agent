@@ -95,6 +95,17 @@ async function discoverModel(apiKey) {
   };
 }
 
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+
+// Models to fall back to when one is overloaded (503). Ordered by preference.
+const FALLBACK_MODELS = [
+  "gemini-3.6-flash",
+  "gemini-3.5-flash",
+  "gemini-flash-latest",
+  "gemini-flash-lite-latest",
+  "gemini-3.5-flash-lite",
+];
+
 async function requestOnce(apiKey, model, profile, fields) {
   const url = `${GEMINI_BASE}/${model}:generateContent`;
   const body = {
@@ -108,6 +119,17 @@ async function requestOnce(apiKey, model, profile, fields) {
     headers: { "Content-Type": "application/json", "x-goog-api-key": apiKey },
     body: JSON.stringify(body),
   });
+}
+
+// Try one model, retrying on 503 (overloaded) / 429 (rate limit) with backoff.
+async function requestWithRetry(apiKey, model, profile, fields, attempts = 3) {
+  let resp;
+  for (let i = 0; i < attempts; i++) {
+    resp = await requestOnce(apiKey, model, profile, fields);
+    if (resp.status !== 503 && resp.status !== 429) return resp; // done (ok or hard error)
+    if (i < attempts - 1) await sleep(700 * (i + 1)); // 0.7s, 1.4s backoff
+  }
+  return resp; // last response (still 503/429)
 }
 
 async function callGemini(fields) {
@@ -130,38 +152,45 @@ async function callGemini(fields) {
     chosenModel = found.model;
   }
 
-  let resp;
-  try {
-    resp = await requestOnce(apiKey, chosenModel, profile, fields);
-  } catch (e) {
-    return { ok: false, error: "Network error contacting Gemini." };
-  }
+  // Build the list of models to try: the chosen one first, then fallbacks.
+  const tryList = [chosenModel, ...FALLBACK_MODELS.filter((m) => m !== chosenModel)];
 
-  // If the chosen model was retired/unavailable, auto-discover and retry once.
-  if (resp.status === 404) {
-    const found = await discoverModel(apiKey);
-    if (found.error) return { ok: false, error: found.error };
-    if (found.model && found.model !== chosenModel) {
-      chosenModel = found.model;
-      try {
-        resp = await requestOnce(apiKey, chosenModel, profile, fields);
-      } catch {
-        return { ok: false, error: "Network error contacting Gemini." };
-      }
+  let resp;
+  for (const model of tryList) {
+    try {
+      resp = await requestWithRetry(apiKey, model, profile, fields);
+    } catch {
+      return { ok: false, error: "Network error contacting Gemini." };
     }
+
+    if (resp.ok) {
+      chosenModel = model;
+      break;
+    }
+    // 503/429 -> this model is busy/limited; try the next fallback model.
+    if (resp.status === 503 || resp.status === 429) continue;
+    // 404 -> model unavailable for this key; try the next one.
+    if (resp.status === 404) continue;
+    // Any other hard error -> stop and report it.
+    break;
   }
 
   if (!resp.ok) {
     const text = await resp.text().catch(() => "");
     if (resp.status === 400 || resp.status === 403)
       return { ok: false, error: `Invalid API key or request. ${text.slice(0, 120)}` };
+    if (resp.status === 503)
+      return {
+        ok: false,
+        error: "All models are busy right now (503). Please try again in a moment.",
+      };
+    if (resp.status === 429)
+      return { ok: false, error: "Rate limited / free quota exceeded. Try again shortly." };
     if (resp.status === 404)
       return {
         ok: false,
         error: "No supported model found. Try the 'Auto-detect' model option.",
       };
-    if (resp.status === 429)
-      return { ok: false, error: "Rate limited / free quota exceeded. Try again shortly." };
     return { ok: false, error: `Gemini error ${resp.status}. ${text.slice(0, 120)}` };
   }
 
