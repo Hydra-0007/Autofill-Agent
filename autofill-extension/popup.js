@@ -27,7 +27,7 @@ function load() {
       if (el) el.value = profile[f] || "";
     });
     document.getElementById("apiKey").value = data.apiKey || "";
-    document.getElementById("model").value = data.model || "gemini-2.5-flash";
+    document.getElementById("model").value = data.model || "auto";
   });
 }
 

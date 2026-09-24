@@ -22,59 +22,77 @@ function buildPromptText(profile, fields) {
   );
 }
 
-// Ask Google which models THIS key can use, and pick a good model.
-// Returns { model } on success, or { error } with the real reason.
-async function discoverModel(apiKey) {
-  let resp;
+// A tiny, cheap request to check whether a model is actually usable by this
+// key. ListModels can report models that 404 on real use ("not available to
+// new users"), so we verify with a real call.
+async function modelWorks(apiKey, model) {
   try {
-    resp = await fetch(`${GEMINI_BASE}?pageSize=1000`, {
-      headers: { "x-goog-api-key": apiKey },
+    const resp = await fetch(`${GEMINI_BASE}/${model}:generateContent`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", "x-goog-api-key": apiKey },
+      body: JSON.stringify({
+        contents: [{ role: "user", parts: [{ text: "ping" }] }],
+        generationConfig: { maxOutputTokens: 1 },
+      }),
     });
+    // Only 200 counts during detection so we skip temporarily-overloaded (503)
+    // models and land on one that is actually responding.
+    return resp.ok;
+  } catch {
+    return false;
+  }
+}
+
+// Discover a model this key can ACTUALLY use. Returns { model } or { error }.
+async function discoverModel(apiKey) {
+  // 1) Get the list the key can see.
+  let listResp;
+  try {
+    listResp = await fetch(GEMINI_BASE, { headers: { "x-goog-api-key": apiKey } });
   } catch {
     return { error: "Network error while listing models." };
   }
-
-  const text = await resp.text().catch(() => "");
+  const listText = await listResp.text().catch(() => "");
   let data = {};
   try {
-    data = JSON.parse(text);
-  } catch {
-    /* leave data empty */
-  }
+    data = JSON.parse(listText);
+  } catch {}
 
-  if (!resp.ok) {
-    const msg = data?.error?.message || text.slice(0, 160) || `HTTP ${resp.status}`;
+  if (!listResp.ok) {
+    const msg = data?.error?.message || listText.slice(0, 160) || `HTTP ${listResp.status}`;
     return { error: `List models failed: ${msg}` };
   }
 
-  const models = data.models || [];
-  const usable = models
-    .filter((m) =>
-      (m.supportedGenerationMethods || []).includes("generateContent")
-    )
+  const listed = (data.models || [])
+    .filter((m) => (m.supportedGenerationMethods || []).includes("generateContent"))
     .map((m) => m.name.replace(/^models\//, ""))
-    // Skip non-text helpers that also support generateContent.
-    .filter((n) => !/embedding|aqa|imagen|veo|tts|image-generation/i.test(n));
+    // Skip non-text/media/experimental helpers.
+    .filter((n) => !/embedding|aqa|imagen|veo|tts|image|lyria|robotics|transcribe|computer-use|deep-research|antigravity|omni/i.test(n));
 
-  if (usable.length === 0) {
-    const total = models.length;
-    return {
-      error:
-        total === 0
-          ? "Your key returned 0 models. It may be a Vertex/Cloud key (use an AI Studio key from aistudio.google.com/apikey) or the region isn't supported."
-          : "No text-generation model available for this key.",
-    };
+  // 2) Build a preference order: newest flash first, plus known-good fallbacks.
+  const preferredNames = [
+    "gemini-3.6-flash",
+    "gemini-flash-latest",
+    "gemini-3.5-flash",
+    "gemini-flash-lite-latest",
+    "gemini-3.5-flash-lite",
+  ];
+  const ordered = [
+    ...preferredNames.filter((n) => listed.includes(n)),
+    ...listed.filter((n) => /flash/.test(n) && !preferredNames.includes(n)),
+    ...listed.filter((n) => !/flash/.test(n)),
+  ];
+
+  // 3) Verify candidates with a real call; return the first that works.
+  for (const model of ordered) {
+    if (await modelWorks(apiKey, model)) return { model };
   }
 
-  // Prefer flash models, newest-ish first; else anything usable.
-  const preferred =
-    usable.find((n) => /gemini-2\.5-flash(-lite)?$/.test(n)) ||
-    usable.find((n) => /2\.5-flash/.test(n)) ||
-    usable.find((n) => n.includes("flash")) ||
-    usable.find((n) => n.includes("gemini")) ||
-    usable[0];
-
-  return { model: preferred };
+  return {
+    error:
+      "None of the available models accepted a request with this key. " +
+      "Check that your key is from aistudio.google.com/apikey and your region is supported.",
+  };
 }
 
 async function requestOnce(apiKey, model, profile, fields) {
@@ -103,7 +121,7 @@ async function callGemini(fields) {
   if (!profile || Object.keys(profile).length === 0)
     return { ok: false, error: "No profile saved." };
 
-  let chosenModel = model || "gemini-2.5-flash";
+  let chosenModel = model || "gemini-3.6-flash";
 
   // If the user picked "auto", discover a working model up front.
   if (chosenModel === "auto") {

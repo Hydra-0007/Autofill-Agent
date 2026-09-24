@@ -64,10 +64,12 @@ apply per your Google AI Studio project). No credit card needed to start.
 
 ## Note on API keys
 
-Google retires older model names over time (e.g. `gemini-2.0-flash` was removed).
-If you get a **404 "model no longer available"** error, pick a current model in
-Settings or choose **Auto-detect a working model** — the extension will call
-Google's ListModels for your key and automatically use a supported one.
+Google retires model names over time, and some models shown by ListModels are
+**not usable by new keys** (calling them returns 404 "no longer available to new
+users"). Because of this, **Auto-detect** doesn't just trust the list — it sends
+a tiny test request to each candidate and picks the first that actually responds
+with 200. If a specific model 404s, the extension automatically re-detects and
+retries. Recommended: leave the model on **Auto-detect**.
 
 Google is also migrating from "standard" to "auth" API keys during 2026. Use the
 current key type Google AI Studio gives you and paste it into Settings.
