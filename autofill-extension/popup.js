@@ -27,7 +27,7 @@ function load() {
       if (el) el.value = profile[f] || "";
     });
     document.getElementById("apiKey").value = data.apiKey || "";
-    document.getElementById("model").value = data.model || "gpt-4o-mini";
+    document.getElementById("model").value = data.model || "gemini-2.0-flash";
   });
 }
 
@@ -62,7 +62,7 @@ document.getElementById("saveBtn").addEventListener("click", () => {
 document.getElementById("fillBtn").addEventListener("click", () => {
   save((payload) => {
     if (!payload.apiKey) {
-      flash("Add your OpenAI API key in Settings.", true);
+      flash("Add your Gemini API key in Settings.", true);
       return;
     }
     if (Object.keys(payload.profile).length === 0) {

@@ -1,9 +1,10 @@
 # AI Form Autofill Agent (Chrome Extension)
 
 An AI **agent** that reads any web form, figures out what each field is asking
-for, and fills it from your saved profile — using OpenAI. Unlike keyword
-matching, the AI *reasons* about each field, so it handles unusual, differently
-named, and brand-new fields, including dropdowns, radios, and checkboxes.
+for, and fills it from your saved profile — using **Google Gemini (free tier)**.
+Unlike keyword matching, the AI *reasons* about each field, so it handles
+unusual, differently named, and brand-new fields, including dropdowns, radios,
+and checkboxes.
 
 ## How it works
 
@@ -13,7 +14,7 @@ named, and brand-new fields, including dropdowns, radios, and checkboxes.
 2. On any form, click "Analyze & Fill".
 3. content.js scrapes every field into a compact descriptor
    (label, name, id, type, placeholder, and options for dropdowns).
-4. background.js sends { profile + fields } to OpenAI and asks it to
+4. background.js sends { profile + fields } to Gemini and asks it to
    return a JSON mapping of field index -> value.
 5. content.js applies each answer, firing input/change events so
    React/Vue/Angular sites register the values.
@@ -23,19 +24,20 @@ named, and brand-new fields, including dropdowns, radios, and checkboxes.
 
 | File | Purpose |
 |------|---------|
-| `manifest.json` | MV3 config; allows requests to api.openai.com |
+| `manifest.json` | MV3 config; allows requests to generativelanguage.googleapis.com |
 | `popup.html/.css/.js` | Profile + Settings (API key, model) + "Analyze & Fill" |
 | `content.js` | Scrapes fields and applies the AI's answers |
-| `background.js` | Service worker that calls the OpenAI API |
+| `background.js` | Service worker that calls the Gemini API |
 | `icons/` | Toolbar icons |
 
 ## Setup
 
-1. Get an OpenAI API key: https://platform.openai.com/api-keys
+1. Get a **free** Gemini API key: https://aistudio.google.com/apikey
+   (no credit card required for the free tier).
 2. Open Chrome → `chrome://extensions` → enable **Developer mode**.
 3. **Load unpacked** → select the `autofill-extension` folder.
-4. Click the extension icon → **Settings** tab → paste your API key,
-   choose a model (`gpt-4o-mini` is cheap and recommended) → **Save**.
+4. Click the extension icon → **Settings** tab → paste your Gemini API key,
+   choose a model (`gemini-2.0-flash` recommended) → **Save**.
 5. Fill in your details on the **Profile** tab → **Save**.
 
 ## Usage
@@ -46,20 +48,24 @@ named, and brand-new fields, including dropdowns, radios, and checkboxes.
 
 ## Cost
 
-Each fill is one API call. With `gpt-4o-mini` a typical form costs a tiny
-fraction of a cent. `gpt-4o` is smarter but more expensive. You pay OpenAI
-directly for your own usage.
+The Gemini **free tier** covers typical personal use at no charge (rate limits
+apply per your Google AI Studio project). No credit card needed to start.
 
 ## Privacy & safety
 
 - Your API key and profile are stored locally via `chrome.storage.local` —
-  they are never sent anywhere except directly to OpenAI when you click
-  **Analyze & Fill**.
-- When you fill a form, the **field structure** (labels/names/placeholders,
-  not the page's other content) **and your profile** are sent to OpenAI so it
-  can decide values. Only use it on sites you trust.
-- Password fields are never scraped or filled, and the agent is instructed
-  never to invent sensitive data (cards, SSNs).
+  never sent anywhere except directly to Google when you click **Analyze & Fill**.
+- When you fill a form, the **field structure** (labels/names/placeholders) **and
+  your profile** are sent to Gemini so it can decide values. Only use it on sites
+  you trust.
+- Password fields are never scraped or filled, and the agent is instructed never
+  to invent sensitive data (cards, SSNs).
+
+## Note on API keys
+
+Google is migrating from "standard" to "auth" API keys during 2026. If you
+create a new key in Google AI Studio, use the current key type it gives you and
+paste it into Settings.
 
 ## Extending
 

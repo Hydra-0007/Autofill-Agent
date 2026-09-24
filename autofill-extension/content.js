@@ -114,8 +114,8 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
     return true;
   }
 
-  // Ask the background worker to call OpenAI.
-  chrome.runtime.sendMessage({ type: "CALL_OPENAI", fields: descriptors }, (res) => {
+  // Ask the background worker to call the AI (Gemini).
+  chrome.runtime.sendMessage({ type: "CALL_AI", fields: descriptors }, (res) => {
     if (!res || !res.ok) {
       sendResponse({ ok: false, error: (res && res.error) || "AI request failed." });
       return;
