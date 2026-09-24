@@ -37,7 +37,8 @@ and checkboxes.
 2. Open Chrome → `chrome://extensions` → enable **Developer mode**.
 3. **Load unpacked** → select the `autofill-extension` folder.
 4. Click the extension icon → **Settings** tab → paste your Gemini API key,
-   choose a model (`gemini-2.0-flash` recommended) → **Save**.
+   choose a model (`gemini-2.5-flash` recommended, or **Auto-detect** to let the
+   extension pick a model your key supports) → **Save**.
 5. Fill in your details on the **Profile** tab → **Save**.
 
 ## Usage
@@ -63,9 +64,13 @@ apply per your Google AI Studio project). No credit card needed to start.
 
 ## Note on API keys
 
-Google is migrating from "standard" to "auth" API keys during 2026. If you
-create a new key in Google AI Studio, use the current key type it gives you and
-paste it into Settings.
+Google retires older model names over time (e.g. `gemini-2.0-flash` was removed).
+If you get a **404 "model no longer available"** error, pick a current model in
+Settings or choose **Auto-detect a working model** — the extension will call
+Google's ListModels for your key and automatically use a supported one.
+
+Google is also migrating from "standard" to "auth" API keys during 2026. Use the
+current key type Google AI Studio gives you and paste it into Settings.
 
 ## Extending
 

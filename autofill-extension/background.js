@@ -22,6 +22,44 @@ function buildPromptText(profile, fields) {
   );
 }
 
+// Ask Google which models THIS key can use, and pick a good flash model.
+async function discoverModel(apiKey) {
+  try {
+    const resp = await fetch(`${GEMINI_BASE}?pageSize=100`, {
+      headers: { "x-goog-api-key": apiKey },
+    });
+    if (!resp.ok) return null;
+    const data = await resp.json();
+    const usable = (data.models || [])
+      .filter((m) =>
+        (m.supportedGenerationMethods || []).includes("generateContent")
+      )
+      .map((m) => m.name.replace(/^models\//, ""));
+
+    // Prefer a fast flash model, then anything usable.
+    const preferred = usable.find((n) => /2\.5-flash($|-lite)/.test(n));
+    const anyFlash = usable.find((n) => n.includes("flash"));
+    return preferred || anyFlash || usable[0] || null;
+  } catch {
+    return null;
+  }
+}
+
+async function requestOnce(apiKey, model, profile, fields) {
+  const url = `${GEMINI_BASE}/${model}:generateContent`;
+  const body = {
+    contents: [
+      { role: "user", parts: [{ text: buildPromptText(profile, fields) }] },
+    ],
+    generationConfig: { temperature: 0, responseMimeType: "application/json" },
+  };
+  return fetch(url, {
+    method: "POST",
+    headers: { "Content-Type": "application/json", "x-goog-api-key": apiKey },
+    body: JSON.stringify(body),
+  });
+}
+
 async function callGemini(fields) {
   const { profile, apiKey, model } = await chrome.storage.local.get([
     "profile",
@@ -33,37 +71,45 @@ async function callGemini(fields) {
   if (!profile || Object.keys(profile).length === 0)
     return { ok: false, error: "No profile saved." };
 
-  const chosenModel = model || "gemini-2.0-flash";
-  const url = `${GEMINI_BASE}/${chosenModel}:generateContent`;
+  let chosenModel = model || "gemini-2.5-flash";
 
-  const body = {
-    contents: [
-      { role: "user", parts: [{ text: buildPromptText(profile, fields) }] },
-    ],
-    generationConfig: {
-      temperature: 0,
-      responseMimeType: "application/json",
-    },
-  };
+  // If the user picked "auto", discover a working model up front.
+  if (chosenModel === "auto") {
+    const found = await discoverModel(apiKey);
+    if (!found)
+      return { ok: false, error: "Could not find a usable model for this key." };
+    chosenModel = found;
+  }
 
   let resp;
   try {
-    resp = await fetch(url, {
-      method: "POST",
-      headers: {
-        "Content-Type": "application/json",
-        "x-goog-api-key": apiKey,
-      },
-      body: JSON.stringify(body),
-    });
+    resp = await requestOnce(apiKey, chosenModel, profile, fields);
   } catch (e) {
     return { ok: false, error: "Network error contacting Gemini." };
+  }
+
+  // If the chosen model was retired/unavailable, auto-discover and retry once.
+  if (resp.status === 404) {
+    const found = await discoverModel(apiKey);
+    if (found && found !== chosenModel) {
+      chosenModel = found;
+      try {
+        resp = await requestOnce(apiKey, chosenModel, profile, fields);
+      } catch {
+        return { ok: false, error: "Network error contacting Gemini." };
+      }
+    }
   }
 
   if (!resp.ok) {
     const text = await resp.text().catch(() => "");
     if (resp.status === 400 || resp.status === 403)
       return { ok: false, error: "Invalid API key or request." };
+    if (resp.status === 404)
+      return {
+        ok: false,
+        error: "No supported model found. Try the 'Auto-detect' model option.",
+      };
     if (resp.status === 429)
       return { ok: false, error: "Rate limited / free quota exceeded. Try again shortly." };
     return { ok: false, error: `Gemini error ${resp.status}. ${text.slice(0, 120)}` };
