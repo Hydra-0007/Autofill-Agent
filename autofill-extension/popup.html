@@ -1,0 +1,63 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <link rel="stylesheet" href="popup.css" />
+  <title>AI Form Autofill</title>
+</head>
+<body>
+  <div class="wrap">
+    <h1>AI Form Autofill</h1>
+    <p class="hint">The AI reads each form field and fills it from your profile.</p>
+
+    <div class="tabs">
+      <button class="tab active" data-tab="profile">Profile</button>
+      <button class="tab" data-tab="settings">Settings</button>
+    </div>
+
+    <!-- PROFILE TAB -->
+    <section id="tab-profile" class="tab-panel active">
+      <label>Full name<input type="text" id="name" placeholder="Jane Doe" /></label>
+      <label>First name<input type="text" id="firstName" placeholder="Jane" /></label>
+      <label>Last name<input type="text" id="lastName" placeholder="Doe" /></label>
+      <label>Email<input type="email" id="email" placeholder="jane@example.com" /></label>
+      <label>Phone<input type="tel" id="phone" placeholder="+1 555 123 4567" /></label>
+      <label>Street address<input type="text" id="address" placeholder="123 Main St" /></label>
+      <label>City<input type="text" id="city" placeholder="Springfield" /></label>
+      <label>State / Region<input type="text" id="state" placeholder="IL" /></label>
+      <label>ZIP / Postal<input type="text" id="zip" placeholder="62704" /></label>
+      <label>Country<input type="text" id="country" placeholder="United States" /></label>
+      <label>Company<input type="text" id="company" placeholder="Acme Inc." /></label>
+      <label>Job title<input type="text" id="jobTitle" placeholder="Software Engineer" /></label>
+      <label>Date of birth<input type="text" id="dob" placeholder="1995-04-23" /></label>
+      <label>
+        Anything else (free text the AI can use for unusual fields)
+        <textarea id="extra" rows="3" placeholder="e.g. LinkedIn URL, gender, nationality, preferred language, how did you hear about us..."></textarea>
+      </label>
+    </section>
+
+    <!-- SETTINGS TAB -->
+    <section id="tab-settings" class="tab-panel">
+      <label>
+        OpenAI API key
+        <input type="password" id="apiKey" placeholder="sk-..." />
+      </label>
+      <p class="tiny">Stored locally in your browser. Get one at platform.openai.com/api-keys</p>
+      <label>
+        Model
+        <select id="model">
+          <option value="gpt-4o-mini">gpt-4o-mini (cheap, fast — recommended)</option>
+          <option value="gpt-4o">gpt-4o (smarter, pricier)</option>
+        </select>
+      </label>
+    </section>
+
+    <div class="btn-row">
+      <button type="button" id="saveBtn" class="secondary">Save</button>
+      <button type="button" id="fillBtn" class="primary">Analyze &amp; Fill</button>
+    </div>
+    <p id="status" class="status"></p>
+  </div>
+  <script src="popup.js"></script>
+</body>
+</html>

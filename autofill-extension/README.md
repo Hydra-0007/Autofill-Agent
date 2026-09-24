@@ -1,0 +1,69 @@
+# AI Form Autofill Agent (Chrome Extension)
+
+An AI **agent** that reads any web form, figures out what each field is asking
+for, and fills it from your saved profile — using OpenAI. Unlike keyword
+matching, the AI *reasons* about each field, so it handles unusual, differently
+named, and brand-new fields, including dropdowns, radios, and checkboxes.
+
+## How it works
+
+```
+1. Save your profile once (name, email, address, + a free-text
+   "anything else" box for unusual info).
+2. On any form, click "Analyze & Fill".
+3. content.js scrapes every field into a compact descriptor
+   (label, name, id, type, placeholder, and options for dropdowns).
+4. background.js sends { profile + fields } to OpenAI and asks it to
+   return a JSON mapping of field index -> value.
+5. content.js applies each answer, firing input/change events so
+   React/Vue/Angular sites register the values.
+```
+
+## Files
+
+| File | Purpose |
+|------|---------|
+| `manifest.json` | MV3 config; allows requests to api.openai.com |
+| `popup.html/.css/.js` | Profile + Settings (API key, model) + "Analyze & Fill" |
+| `content.js` | Scrapes fields and applies the AI's answers |
+| `background.js` | Service worker that calls the OpenAI API |
+| `icons/` | Toolbar icons |
+
+## Setup
+
+1. Get an OpenAI API key: https://platform.openai.com/api-keys
+2. Open Chrome → `chrome://extensions` → enable **Developer mode**.
+3. **Load unpacked** → select the `autofill-extension` folder.
+4. Click the extension icon → **Settings** tab → paste your API key,
+   choose a model (`gpt-4o-mini` is cheap and recommended) → **Save**.
+5. Fill in your details on the **Profile** tab → **Save**.
+
+## Usage
+
+- Go to any page with a form.
+- Click the extension icon → **Analyze & Fill**.
+- The popup reports how many fields the AI filled.
+
+## Cost
+
+Each fill is one API call. With `gpt-4o-mini` a typical form costs a tiny
+fraction of a cent. `gpt-4o` is smarter but more expensive. You pay OpenAI
+directly for your own usage.
+
+## Privacy & safety
+
+- Your API key and profile are stored locally via `chrome.storage.local` —
+  they are never sent anywhere except directly to OpenAI when you click
+  **Analyze & Fill**.
+- When you fill a form, the **field structure** (labels/names/placeholders,
+  not the page's other content) **and your profile** are sent to OpenAI so it
+  can decide values. Only use it on sites you trust.
+- Password fields are never scraped or filled, and the agent is instructed
+  never to invent sensitive data (cards, SSNs).
+
+## Extending
+
+- Add more profile inputs in `popup.html` and include their ids in
+  `PROFILE_FIELDS` in `popup.js` — the AI automatically uses any profile keys.
+- After editing files, click the reload icon on the extension card in
+  `chrome://extensions`.
