@@ -1,0 +1,17 @@
+[Unit]
+Description=Run the CISA KEV -> Telegram bot every 2 hours
+Documentation=https://www.cisa.gov/known-exploited-vulnerabilities-catalog
+
+[Timer]
+# Run shortly after login/boot so you get an alert right away...
+OnBootSec=2min
+OnStartupSec=2min
+# ...then every 2 hours after the previous run finished.
+OnUnitActiveSec=2h
+# If the laptop was asleep/off when a run was due, run as soon as it's back.
+Persistent=true
+# Spread the start by up to 1 min so you're not hammering CISA on the dot.
+AccuracySec=1min
+
+[Install]
+WantedBy=timers.target

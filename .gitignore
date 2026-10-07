@@ -1,0 +1,10 @@
+# Secrets & local state — never commit these
+.env
+seen_cves.json
+kev_sample.json
+
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+venv/
