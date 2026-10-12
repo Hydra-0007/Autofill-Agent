@@ -49,6 +49,28 @@ groups, and checkboxes.
 - Click the extension icon → **Analyze & Fill**.
 - Filled fields flash with a purple outline. **Review them before submitting.**
 
+## Yes/No and screening questions
+
+The extension understands the different ways forms build these questions:
+normal radio buttons, styled radios whose real input is hidden, Google-Forms
+style ARIA radios, toggles/switches, native dropdowns, and custom dropdowns
+(React-Select, `role="combobox"`/`listbox`) whose options only appear when
+opened.
+
+The AI can only answer what it knows, so put your usual answers in
+**Profile → Your answers to common questions**, one per line:
+
+```
+Authorized to work in India: Yes
+Need visa sponsorship: No
+Willing to relocate: Yes
+Notice period: 30 days
+Disability / veteran / gender questions: Prefer not to say
+```
+
+Wording doesn't have to match the form; the AI matches by meaning. Questions
+it can't answer from your profile are left for you.
+
 ## What it will and won't do
 
 - Only fills **empty** fields — never overwrites what you typed.

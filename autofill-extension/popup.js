@@ -2,7 +2,7 @@
 const PROFILE_FIELDS = [
   "name", "firstName", "lastName", "email", "phone",
   "address", "city", "state", "zip", "country",
-  "company", "jobTitle", "dob", "extra",
+  "company", "jobTitle", "dob", "extra", "answers",
 ];
 
 const ALL_SITES = { origins: ["<all_urls>"] };

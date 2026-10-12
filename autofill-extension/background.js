@@ -30,7 +30,14 @@ Filling rules:
 - kind "text": return the value. Respect "type": date -> YYYY-MM-DD, month -> YYYY-MM, number/tel -> digits as appropriate, email -> an email. Respect "maxlength" and "pattern" if present. Split or join names and addresses as needed (e.g. first name from full name).
 - kind "select": return the "value" of one of the provided options, matching by meaning (e.g. "United States" -> "US").
 - kind "radio-group": use "question" to understand the group, and return the "value" of the option to select.
+- kind "dropdown": a custom dropdown. If "options" are given, return one option's text exactly. If not, return the option text you expect it to show (e.g. "Yes", "No", "Prefer not to say").
 - kind "checkbox": return "true" only if the profile clearly says it should be ticked. Never tick terms, consent, privacy, marketing or newsletter boxes.
+
+Yes/No and screening questions:
+- The profile's "answers" entry holds the user's own answers to common questions (one per line, "question: answer"). Match form questions to them by meaning, not exact wording (e.g. "Do you require sponsorship?" matches "Need visa sponsorship: No"). Pay attention to negation: "Do you NOT require..." flips the answer.
+- You may also answer when it follows directly from profile facts, e.g. "Are you 18 or older?" from date of birth and TODAY, or "Do you live in <country>?" from the address.
+- For demographic questions (gender, race, disability, veteran status) only answer if the profile gives an answer; if it says "prefer not to say", pick the option closest to "I don't wish to answer".
+- Otherwise leave the question out so the user answers it themselves. Never guess.
 - Each index at most once.`;
 
 const RESPONSE_SCHEMA = {
@@ -126,7 +133,12 @@ function buildBody(profile, fields, withThinking) {
     contents: [
       {
         role: "user",
-        parts: [{ text: "PROFILE:\n" + JSON.stringify(profile) + "\n\nFIELDS:\n" + JSON.stringify(fields) }],
+        parts: [{
+          text:
+            "TODAY: " + new Date().toISOString().slice(0, 10) +
+            "\n\nPROFILE:\n" + JSON.stringify(profile) +
+            "\n\nFIELDS:\n" + JSON.stringify(fields),
+        }],
       },
     ],
     generationConfig: {

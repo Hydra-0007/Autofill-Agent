@@ -1,8 +1,12 @@
 // content.js — injected on demand (when the user clicks "Analyze & Fill") into
 // the page and its frames. Exposes two functions the background worker calls:
 //   window.__aiAutofill.collect() -> field descriptors for the AI
-//   window.__aiAutofill.apply(answers) -> fills fields, returns count filled
+//   window.__aiAutofill.apply(answers) -> fills fields, resolves to count filled
 // Injection can happen more than once per page, so everything is guarded.
+//
+// Handles native inputs/selects AND the custom widgets many forms use instead:
+// ARIA radios (Google Forms), hidden-input styled radios, ARIA checkboxes and
+// switches, and custom dropdowns (role=combobox / role=listbox, React-Select).
 
 (() => {
   if (window.__aiAutofill) return;
@@ -20,18 +24,30 @@
   const CONSENT_RE =
     /agree|accept|consent|terms|condition|privacy|policy|gdpr|newsletter|subscri|marketing|promot|offers|opt.?in|remember me|keep me|stay signed|signed in/i;
 
+  // Anything a user can answer. Used to detect "this container belongs to a
+  // different question".
+  const CONTROL_SEL =
+    'input:not([type=hidden]), select, textarea, [role=radio], [role=checkbox], [role=switch], [role=combobox], [role=listbox], [aria-haspopup=listbox]';
+
+  const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+
   // ---------------------------------------------------------------- helpers
 
   const clean = (s, max = MAX_TEXT) =>
     String(s || "").replace(/\s+/g, " ").trim().slice(0, max);
 
-  // Text of a node without the text of any form controls inside it (a <label>
-  // wrapping a <select> would otherwise include every option).
-  function textWithoutControls(node) {
+  const same = (a, b) => clean(a, 500).toLowerCase() === clean(b, 500).toLowerCase();
+
+  // Text of a node, minus form controls and any extra nodes in `exclude`.
+  function textOf(node, exclude = []) {
     if (!node) return "";
+    exclude.forEach((n) => n.setAttribute && n.setAttribute("data-aiaf-x", ""));
     const clone = node.cloneNode(true);
-    clone.querySelectorAll("input, select, textarea, option, script, style").forEach((n) => n.remove());
-    return clean(clone.textContent);
+    exclude.forEach((n) => n.removeAttribute && n.removeAttribute("data-aiaf-x"));
+    clone
+      .querySelectorAll('[data-aiaf-x], input, select, textarea, option, [role=option], [role=listbox], script, style, svg')
+      .forEach((n) => n.remove());
+    return clean(clone.textContent, 300);
   }
 
   function byIds(el, attr) {
@@ -47,54 +63,62 @@
     );
   }
 
-  function labelFor(el) {
+  function labelsOf(el) {
+    const out = el.labels ? Array.from(el.labels) : [];
+    const wrap = el.closest && el.closest("label");
+    if (wrap && !out.includes(wrap)) out.push(wrap);
+    return out;
+  }
+
+  // Short label directly attached to a control.
+  function ownLabel(el) {
     const viaLabelledBy = byIds(el, "aria-labelledby");
     if (viaLabelledBy) return viaLabelledBy;
-
-    if (el.labels && el.labels.length) {
-      const t = Array.from(el.labels).map(textWithoutControls).filter(Boolean).join(" ");
-      if (t) return clean(t);
-    }
+    const t = labelsOf(el).map((l) => textOf(l)).filter(Boolean).join(" ");
+    if (t) return clean(t);
     if (el.getAttribute("aria-label")) return clean(el.getAttribute("aria-label"));
     if (el.title) return clean(el.title);
-
-    // Fallback: short text right before the field, or in a small parent.
-    let prev = el.previousElementSibling;
-    if (prev && !prev.matches("input, select, textarea")) {
-      const t = textWithoutControls(prev);
-      if (t && t.length <= 80) return t;
-    }
-    let p = el.parentElement;
-    for (let i = 0; i < 2 && p; i++, p = p.parentElement) {
-      if (p.querySelectorAll("input, select, textarea").length > 1) break;
-      const t = textWithoutControls(p);
-      if (t && t.length <= 80) return t;
-    }
     return "";
   }
 
-  // The question a radio group asks: <legend>, role=radiogroup label, or the
-  // text of the nearest container holding the whole group.
-  function questionFor(radios) {
-    const first = radios[0];
+  // Find the question that a control (or group of controls) answers by walking
+  // up from their common container: its own text (minus the options), then the
+  // element just before it. Stops before reaching another question's controls.
+  function contextQuestion(els) {
+    const first = els[0];
+
     const fs = first.closest("fieldset");
-    if (fs) {
+    if (fs && els.every((e) => fs.contains(e))) {
       const legend = fs.querySelector("legend");
-      if (legend) return textWithoutControls(legend);
+      if (legend && textOf(legend)) return clean(textOf(legend), 200);
     }
     const group = first.closest('[role="radiogroup"], [role="group"]');
     if (group) {
       const t = byIds(group, "aria-labelledby") || clean(group.getAttribute("aria-label"));
-      if (t) return t;
+      if (t) return clean(t, 200);
     }
+
+    const mine = new Set(els);
+    const exclude = [...els];
+    els.forEach((e) => labelsOf(e).forEach((l) => { mine.add(l); exclude.push(l); }));
+    const isMine = (c) => els.some((e) => e === c || e.contains(c) || c.contains(e));
+
     let p = first.parentElement;
-    for (let i = 0; i < 5 && p; i++, p = p.parentElement) {
-      if (radios.every((r) => p.contains(r))) {
-        const prev = p.previousElementSibling;
-        const t = prev ? textWithoutControls(prev) : "";
-        if (t && t.length <= 150) return clean(t, 150);
-        break;
+    while (p && !els.every((e) => p.contains(e))) p = p.parentElement;
+
+    for (let i = 0; i < 6 && p && p !== document.body && p !== document.documentElement; i++) {
+      const others = Array.from(p.querySelectorAll(CONTROL_SEL)).filter((c) => !isMine(c));
+      if (others.length) break; // this container holds a different question too
+
+      const own = textOf(p, exclude);
+      if (own.length >= 3) return clean(own, 200);
+
+      const prev = p.previousElementSibling;
+      if (prev && !prev.querySelector(CONTROL_SEL) && !prev.matches(CONTROL_SEL)) {
+        const t = textOf(prev);
+        if (t.length >= 3) return clean(t, 200);
       }
+      p = p.parentElement;
     }
     return "";
   }
@@ -136,17 +160,17 @@
     return true;
   }
 
+  const seen = (el, min = 8) => checkVisible(el, true) && onPage(el, min);
+
   function isHumanVisible(el) {
     const type = (el.type || "").toLowerCase();
     if (type === "checkbox" || type === "radio") {
-      // Custom-styled toggles often hide the real input (opacity:0) under a
-      // visible label, so accept them if the input or its label is visible.
-      if (checkVisible(el, true) && onPage(el, 6)) return true;
-      if (!checkVisible(el, false)) return false;
-      const lbl = (el.labels && el.labels[0]) || el.parentElement;
-      return !!lbl && checkVisible(lbl, true) && onPage(lbl, 8);
+      // Styled toggles often hide the real input (opacity:0 or display:none)
+      // and show a <label> instead. Accept if the input OR its label is seen.
+      if (seen(el, 6)) return true;
+      return labelsOf(el).some((l) => seen(l, 8));
     }
-    return checkVisible(el, true) && onPage(el, 8);
+    return seen(el, 8);
   }
 
   // querySelectorAll that also descends into open shadow roots.
@@ -162,6 +186,9 @@
     if (el.tagName === "SELECT") return el.selectedIndex > 0;
     return String(el.value || "").trim() !== "";
   }
+
+  const isDisabled = (el) =>
+    el.disabled || el.readOnly || el.getAttribute("aria-disabled") === "true" || el.getAttribute("aria-readonly") === "true";
 
   // If the user is focused inside a form, only fill that form. Otherwise
   // consider the whole page.
@@ -179,25 +206,182 @@
       if (v) d[a] = v;
     }
     if (el.maxLength > 0) d.maxlength = el.maxLength;
-    if (el.required) d.required = true;
+    if (el.required || el.getAttribute("aria-required") === "true") d.required = true;
     const hint = byIds(el, "aria-describedby");
     if (hint) d.hint = hint;
     return d;
   }
 
+  // ---------------------------------------------------- custom dropdowns
+
+  const optionText = (o) =>
+    clean(o.getAttribute("aria-label") || o.textContent || o.getAttribute("data-value"), 120);
+
+  function listboxFor(el) {
+    if (el.getAttribute("role") === "listbox") return el;
+    const ids = `${el.getAttribute("aria-controls") || ""} ${el.getAttribute("aria-owns") || ""}`.split(/\s+/).filter(Boolean);
+    const root = el.getRootNode();
+    for (const id of ids) {
+      const n = root.getElementById ? root.getElementById(id) : document.getElementById(id);
+      if (n) return n;
+    }
+    return null;
+  }
+
+  // Options already in the DOM (Google Forms keeps them; React-Select doesn't).
+  function knownOptions(el) {
+    const lb = listboxFor(el);
+    if (!lb) return [];
+    return Array.from(lb.querySelectorAll('[role="option"]'))
+      .filter((o) => o.getAttribute("aria-disabled") !== "true")
+      .map(optionText)
+      .filter((t) => t && !/^(choose|select|please select|--+|-)\b/i.test(t))
+      .slice(0, MAX_OPTIONS);
+  }
+
+  // Has a custom dropdown already been answered?
+  function comboHasValue(el) {
+    if (el.tagName === "INPUT" && el.value.trim()) return true;
+    const lb = listboxFor(el);
+    if (lb) {
+      const sel = lb.querySelector('[role="option"][aria-selected="true"]');
+      if (sel && sel.getAttribute("data-value") !== "" && !/^(choose|select)/i.test(optionText(sel))) return true;
+    }
+    // React-Select & friends render the chosen value next to the input.
+    let p = el.parentElement;
+    for (let i = 0; i < 4 && p; i++, p = p.parentElement) {
+      if (p.querySelector('[class*="singleValue"], [class*="single-value"], [class*="multiValue"], [class*="multi-value"]')) return true;
+    }
+    if (el.tagName === "BUTTON") {
+      const t = clean(el.textContent);
+      return !!t && !/^(select|choose|please|--|-)/i.test(t);
+    }
+    return false;
+  }
+
+  function visibleOptions(el) {
+    const set = new Set();
+    const lb = listboxFor(el);
+    if (lb) lb.querySelectorAll('[role="option"]').forEach((o) => set.add(o));
+    deepQueryAll(document, '[role="option"]').forEach((o) => set.add(o));
+    return [...set].filter((o) => o.getAttribute("aria-disabled") !== "true" && checkVisible(o, true) && onPage(o, 2));
+  }
+
+  function bestOption(opts, value) {
+    const v = clean(value, 500).toLowerCase();
+    if (!v) return null;
+    const texts = opts.map((o) => ({ o, t: optionText(o).toLowerCase(), d: clean(o.getAttribute("data-value"), 120).toLowerCase() }));
+    return (
+      texts.find((x) => x.t === v || x.d === v)?.o ||
+      texts.find((x) => x.t.startsWith(v) || v.startsWith(x.t))?.o ||
+      (v.length >= 3 ? texts.find((x) => x.t.includes(v))?.o : null) ||
+      null
+    );
+  }
+
+  function realClick(el) {
+    const o = { bubbles: true, cancelable: true, composed: true, button: 0, view: window };
+    el.dispatchEvent(new PointerEvent("pointerdown", o));
+    el.dispatchEvent(new MouseEvent("mousedown", o));
+    el.dispatchEvent(new PointerEvent("pointerup", o));
+    el.dispatchEvent(new MouseEvent("mouseup", o));
+    el.click();
+  }
+
+  const key = (el, k) =>
+    el.dispatchEvent(new KeyboardEvent("keydown", { key: k, code: k, bubbles: true, cancelable: true, composed: true }));
+
+  async function waitFor(fn, ms = 1500) {
+    const end = Date.now() + ms;
+    while (Date.now() < end) {
+      const r = fn();
+      if (r) return r;
+      await sleep(80);
+    }
+    return fn();
+  }
+
+  async function pickFromCombo(el, value) {
+    el.focus?.();
+    realClick(el);
+    let opts = await waitFor(() => { const o = visibleOptions(el); return o.length ? o : null; }, 500);
+    if (!opts) {
+      key(el, "ArrowDown");
+      opts = await waitFor(() => { const o = visibleOptions(el); return o.length ? o : null; }, 500);
+    }
+    let match = opts && bestOption(opts, value);
+
+    // Searchable dropdowns: type to filter, then look again.
+    if (!match && el.tagName === "INPUT") {
+      nativeSet(el, String(value));
+      el.dispatchEvent(new Event("input", { bubbles: true }));
+      match = await waitFor(() => bestOption(visibleOptions(el), value), 1500);
+      if (!match && !visibleOptions(el).length && !opts) {
+        // A free-text autocomplete with no option list: keep the typed text.
+        el.dispatchEvent(new Event("change", { bubbles: true }));
+        return true;
+      }
+    }
+
+    if (match) {
+      realClick(match);
+      await sleep(120);
+      return true;
+    }
+
+    // No suitable option: undo any typing and close the menu.
+    if (el.tagName === "INPUT" && el.value) {
+      nativeSet(el, "");
+      el.dispatchEvent(new Event("input", { bubbles: true }));
+    }
+    key(el, "Escape");
+    return false;
+  }
+
   // -------------------------------------------------------------- collect
 
-  // index -> { kind, el } or { kind: "radio", els: [...] }
+  // index -> target. Kinds:
+  //   text   { el }                  native input/textarea
+  //   select { el }                  native <select>
+  //   choice { opts:[{el,value}], checked() }   radio group (native or ARIA)
+  //   toggle { el, checked() }       checkbox / switch (native or ARIA)
+  //   combo  { el }                  custom dropdown
   let targets = [];
 
   function collect() {
     targets = [];
     const descriptors = [];
-    const radioGroups = new Map();
     const root = scopeRoot();
+    const full = () => descriptors.length >= MAX_FIELDS;
+    const add = (d, t) => {
+      if (full()) return;
+      d.index = targets.length;
+      descriptors.push(d);
+      targets.push(t);
+    };
 
+    // --- custom dropdowns first, so native loop can skip their inputs
+    const combos = new Set();
+    for (const el of deepQueryAll(root, '[role="combobox"], [aria-haspopup="listbox"], [role="listbox"]')) {
+      if (el.tagName === "SELECT") continue;
+      if (el.getAttribute("role") === "listbox" && (el.closest('[role="combobox"]') || deepQueryAll(document, `[aria-controls~="${CSS.escape(el.id || "_")}"]`).length)) continue;
+      if (isDisabled(el) || !seen(el, 8)) continue;
+      if (el.closest('[role="search"], search')) continue;
+      combos.add(el);
+      if (comboHasValue(el)) continue;
+      const label = ownLabel(el) || contextQuestion([el]);
+      const options = knownOptions(el);
+      const d = { kind: "dropdown", label, ...fieldAttrs(el) };
+      if (options.length) d.options = options;
+      else d.note = "Options appear only when opened; answer with the option text you expect.";
+      add(d, { kind: "combo", el });
+    }
+
+    // --- native fields
+    const radioGroups = new Map();
     for (const el of deepQueryAll(root, "input, textarea, select")) {
-      if (descriptors.length >= MAX_FIELDS) break;
+      if (full()) break;
+      if (combos.has(el) || [...combos].some((c) => c.contains(el))) continue;
       if (el.disabled || el.readOnly) continue;
       const tag = el.tagName.toLowerCase();
       const type = tag === "input" ? (el.type || "text").toLowerCase() : tag;
@@ -206,51 +390,83 @@
       if (!isHumanVisible(el)) continue;
 
       if (type === "radio") {
-        // Group by (form, name); unnamed radios stand alone.
         const owner = el.form || el.getRootNode();
         if (!radioGroups.has(owner)) radioGroups.set(owner, new Map());
         const byName = radioGroups.get(owner);
-        const key = el.name || Symbol("unnamed");
-        if (!byName.has(key)) byName.set(key, []);
-        byName.get(key).push(el);
+        const k = el.name || Symbol("unnamed");
+        if (!byName.has(k)) byName.set(k, []);
+        byName.get(k).push(el);
         continue;
       }
 
       if (type === "checkbox") {
         if (el.checked) continue; // never uncheck anything
-        const label = labelFor(el);
+        const label = ownLabel(el) || contextQuestion([el]);
         if (CONSENT_RE.test(label + " " + el.name + " " + el.id)) continue;
-        descriptors.push({ index: targets.length, kind: "checkbox", label, ...fieldAttrs(el) });
-        targets.push({ kind: "checkbox", el });
+        add({ kind: "checkbox", label, ...fieldAttrs(el) }, { kind: "toggle", el, checked: () => el.checked });
         continue;
       }
 
       if (hasValue(el)) continue; // don't overwrite what's already there
 
-      const d = { index: targets.length, kind: tag === "select" ? "select" : "text", type, label: labelFor(el), ...fieldAttrs(el) };
+      const label = ownLabel(el) || contextQuestion([el]);
       if (tag === "select") {
-        d.options = Array.from(el.options)
+        const options = Array.from(el.options)
           .filter((o) => !o.disabled && o.value !== "")
           .slice(0, MAX_OPTIONS)
           .map((o) => ({ value: clean(o.value, 60), text: clean(o.text, 80) }));
-        if (!d.options.length) continue;
+        if (!options.length) continue;
+        add({ kind: "select", label, options, ...fieldAttrs(el) }, { kind: "select", el });
+      } else {
+        add({ kind: "text", type, label, ...fieldAttrs(el) }, { kind: "text", el });
       }
-      descriptors.push(d);
-      targets.push({ kind: d.kind, el });
     }
 
-    const allGroups = [...radioGroups.values()].flatMap((m) => [...m.values()]);
-    for (const radios of allGroups) {
-      if (descriptors.length >= MAX_FIELDS) break;
-      if (radios.some((r) => r.checked)) continue; // already answered
-      descriptors.push({
-        index: targets.length,
-        kind: "radio-group",
-        question: questionFor(radios),
-        name: clean(radios[0].name),
-        options: radios.map((r) => ({ value: clean(r.value, 60), text: labelFor(r) })),
-      });
-      targets.push({ kind: "radio", els: radios });
+    for (const byName of radioGroups.values()) {
+      for (const radios of byName.values()) {
+        if (full() || radios.some((r) => r.checked)) continue;
+        add(
+          {
+            kind: "radio-group",
+            question: contextQuestion(radios),
+            name: clean(radios[0].name),
+            options: radios.map((r) => ({ value: clean(r.value, 60), text: ownLabel(r) })),
+          },
+          { kind: "choice", opts: radios.map((r) => ({ el: r, value: r.value, text: ownLabel(r) })), checked: () => radios.some((r) => r.checked) }
+        );
+      }
+    }
+
+    // --- ARIA radio groups (Google Forms, many design systems)
+    const ariaGroups = new Map();
+    for (const el of deepQueryAll(root, '[role="radio"]:not(input)')) {
+      if (isDisabled(el) || !seen(el, 6)) continue;
+      const g = el.closest('[role="radiogroup"]') || el.parentElement;
+      if (!ariaGroups.has(g)) ariaGroups.set(g, []);
+      ariaGroups.get(g).push(el);
+    }
+    for (const radios of ariaGroups.values()) {
+      const isOn = (r) => r.getAttribute("aria-checked") === "true";
+      if (full() || radios.some(isOn)) continue;
+      const opts = radios.map((r, i) => ({
+        el: r,
+        value: clean(r.getAttribute("data-value") || r.getAttribute("aria-label") || textOf(r) || String(i), 60),
+        text: clean(r.getAttribute("aria-label") || byIds(r, "aria-labelledby") || textOf(r) || r.getAttribute("data-value"), 80),
+      }));
+      add(
+        { kind: "radio-group", question: contextQuestion(radios), options: opts.map(({ value, text }) => ({ value, text })) },
+        { kind: "choice", opts, checked: () => radios.some(isOn) }
+      );
+    }
+
+    // --- ARIA checkboxes and switches
+    for (const el of deepQueryAll(root, '[role="checkbox"]:not(input), [role="switch"]:not(input)')) {
+      if (full()) break;
+      if (isDisabled(el) || !seen(el, 6)) continue;
+      if (el.getAttribute("aria-checked") === "true") continue;
+      const label = ownLabel(el) || textOf(el) || contextQuestion([el]);
+      if (CONSENT_RE.test(label)) continue;
+      add({ kind: "checkbox", label }, { kind: "toggle", el, checked: () => el.getAttribute("aria-checked") === "true" });
     }
 
     return descriptors;
@@ -279,6 +495,7 @@
   }
 
   function highlight(el) {
+    if (!el || !el.style) return;
     const prev = el.style.outline;
     const prevOffset = el.style.outlineOffset;
     el.style.outline = "2px solid #6366f1";
@@ -288,6 +505,9 @@
       el.style.outlineOffset = prevOffset;
     }, 2500);
   }
+
+  // What the user actually sees for a native radio/checkbox (may be its label).
+  const visual = (el) => (seen(el, 6) ? el : labelsOf(el).find((l) => seen(l, 8)) || el);
 
   const pad = (n) => String(n).padStart(2, "0");
 
@@ -312,53 +532,68 @@
     return v;
   }
 
-  const same = (a, b) => String(a).trim().toLowerCase() === String(b).trim().toLowerCase();
-
-  function apply(answers) {
+  async function apply(answers) {
     let filled = 0;
     for (const { index, value } of answers || []) {
       const t = targets[index];
       if (!t || value == null || String(value).trim() === "") continue;
 
-      if (t.kind === "radio") {
-        const r = t.els.find((x) => x.isConnected && (same(x.value, value) || same(labelFor(x), value)));
-        if (r && !t.els.some((x) => x.checked)) {
-          r.click();
-          highlight(r.labels?.[0] || r);
+      try {
+        if (t.kind === "choice") {
+          if (t.checked()) continue;
+          const o =
+            t.opts.find((x) => same(x.value, value)) ||
+            t.opts.find((x) => same(x.text, value)) ||
+            t.opts.find((x) => x.text && clean(x.text).toLowerCase().startsWith(clean(value).toLowerCase()));
+          if (!o || !o.el.isConnected) continue;
+          if (o.el.tagName === "INPUT") o.el.click();
+          else realClick(o.el);
+          highlight(o.el.tagName === "INPUT" ? visual(o.el) : o.el);
           filled++;
+          continue;
         }
-        continue;
-      }
 
-      const el = t.el;
-      if (!el.isConnected || el.disabled || el.readOnly) continue;
-
-      if (t.kind === "checkbox") {
-        const want = /^(true|yes|on|1|checked)$/i.test(String(value).trim());
-        if (want && !el.checked) {
-          el.click();
-          highlight(el.labels?.[0] || el);
+        if (t.kind === "toggle") {
+          const want = /^(true|yes|on|1|checked)$/i.test(String(value).trim());
+          if (!want || t.checked() || !t.el.isConnected) continue;
+          if (t.el.tagName === "INPUT") t.el.click();
+          else realClick(t.el);
+          highlight(t.el.tagName === "INPUT" ? visual(t.el) : t.el);
           filled++;
+          continue;
         }
-        continue;
-      }
 
-      if (hasValue(el)) continue; // user typed something while the AI was thinking
+        const el = t.el;
+        if (!el.isConnected || isDisabled(el)) continue;
 
-      if (t.kind === "select") {
-        const opt = Array.from(el.options).find((o) => !o.disabled && (same(o.value, value) || same(o.text, value)));
-        if (!opt) continue;
-        fire(el, opt.value);
+        if (t.kind === "combo") {
+          if (comboHasValue(el)) continue;
+          if (await pickFromCombo(el, value)) {
+            highlight(el.closest('[class*="control"], [class*="container"]') || el);
+            filled++;
+          }
+          continue;
+        }
+
+        if (hasValue(el)) continue; // user typed something while the AI was thinking
+
+        if (t.kind === "select") {
+          const opt = Array.from(el.options).find((o) => !o.disabled && (same(o.value, value) || same(o.text, value)));
+          if (!opt) continue;
+          fire(el, opt.value);
+          highlight(el);
+          filled++;
+          continue;
+        }
+
+        const v = normalise(el, value);
+        if (v == null || v === "") continue;
+        fire(el, v);
         highlight(el);
         filled++;
-        continue;
+      } catch {
+        // One broken widget shouldn't stop the rest of the form.
       }
-
-      const v = normalise(el, value);
-      if (v == null || v === "") continue;
-      fire(el, v);
-      highlight(el);
-      filled++;
     }
     return filled;
   }
