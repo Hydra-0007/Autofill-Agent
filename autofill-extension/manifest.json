@@ -1,10 +1,11 @@
 {
   "manifest_version": 3,
   "name": "AI Form Autofill Agent",
-  "version": "2.1.0",
+  "version": "2.2.0",
   "description": "An AI agent that analyzes any web form and fills it intelligently using your saved profile via Google Gemini (free tier).",
   "permissions": ["storage", "activeTab", "scripting"],
   "host_permissions": ["https://generativelanguage.googleapis.com/*"],
+  "optional_host_permissions": ["<all_urls>"],
   "background": {
     "service_worker": "background.js"
   },
@@ -21,12 +22,5 @@
     "16": "icons/icon16.png",
     "48": "icons/icon48.png",
     "128": "icons/icon128.png"
-  },
-  "content_scripts": [
-    {
-      "matches": ["<all_urls>"],
-      "js": ["content.js"],
-      "run_at": "document_idle"
-    }
-  ]
+  }
 }

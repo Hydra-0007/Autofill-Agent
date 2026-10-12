@@ -3,8 +3,8 @@
 An AI **agent** that reads any web form, figures out what each field is asking
 for, and fills it from your saved profile — using **Google Gemini (free tier)**.
 Unlike keyword matching, the AI *reasons* about each field, so it handles
-unusual, differently named, and brand-new fields, including dropdowns, radios,
-and checkboxes.
+unusual, differently named, and brand-new fields, including dropdowns, radio
+groups, and checkboxes.
 
 ## How it works
 
@@ -12,67 +12,79 @@ and checkboxes.
 1. Save your profile once (name, email, address, + a free-text
    "anything else" box for unusual info).
 2. On any form, click "Analyze & Fill".
-3. content.js scrapes every field into a compact descriptor
-   (label, name, id, type, placeholder, and options for dropdowns).
-4. background.js sends { profile + fields } to Gemini and asks it to
-   return a JSON mapping of field index -> value.
-5. content.js applies each answer, firing input/change events so
-   React/Vue/Angular sites register the values.
+3. background.js injects content.js into the tab (only now — nothing runs
+   on pages you don't fill).
+4. content.js collects every empty, visible field into a compact descriptor
+   (label, type, name, hints, dropdown/radio options with their text). Radio
+   buttons are grouped with their question. Open shadow DOM is included.
+5. background.js sends { profile + fields } to Gemini with a strict JSON
+   schema and gets back field index -> value.
+6. content.js applies each answer, firing focus/input/change/blur events so
+   React/Vue/Angular register them, and briefly highlights what it filled.
 ```
 
 ## Files
 
 | File | Purpose |
 |------|---------|
-| `manifest.json` | MV3 config; allows requests to generativelanguage.googleapis.com |
-| `popup.html/.css/.js` | Profile + Settings (API key, model) + "Analyze & Fill" |
-| `content.js` | Scrapes fields and applies the AI's answers |
-| `background.js` | Service worker that calls the Gemini API |
+| `manifest.json` | MV3 config; on-demand injection via `activeTab` + `scripting` |
+| `popup.html/.css/.js` | Profile + Settings (API key, model, iframe option) + "Analyze & Fill" |
+| `content.js` | Collects fields and applies the AI's answers (injected on click) |
+| `background.js` | Service worker: orchestrates the fill and calls the Gemini API |
 | `icons/` | Toolbar icons |
 
 ## Setup
 
 1. Get a **free** Gemini API key: https://aistudio.google.com/apikey
-   (no credit card required for the free tier).
 2. Open Chrome → `chrome://extensions` → enable **Developer mode**.
 3. **Load unpacked** → select the `autofill-extension` folder.
-4. Click the extension icon → **Settings** tab → paste your Gemini API key,
-   choose a model (`gemini-2.5-flash` recommended, or **Auto-detect** to let the
-   extension pick a model your key supports) → **Save**.
+4. Click the extension icon → **Settings** → paste your key, leave the model on
+   **Auto-detect** (recommended) → **Save**.
 5. Fill in your details on the **Profile** tab → **Save**.
 
 ## Usage
 
-- Go to any page with a form.
+- Go to a page with a form. Click into the form you want filled (optional —
+  if a field is focused, only that form is filled; otherwise the whole page).
 - Click the extension icon → **Analyze & Fill**.
-- The popup reports how many fields the AI filled.
+- Filled fields flash with a purple outline. **Review them before submitting.**
 
-## Cost
+## What it will and won't do
 
-The Gemini **free tier** covers typical personal use at no charge (rate limits
-apply per your Google AI Studio project). No credit card needed to start.
+- Only fills **empty** fields — never overwrites what you typed.
+- Never unchecks a box, and never ticks terms / consent / privacy / newsletter
+  / "remember me" boxes.
+- Skips password, file, search, and hidden fields.
+- Skips fields a human can't see (off-screen, zero-size, transparent, clipped,
+  `visibility:hidden`). This stops pages from planting invisible decoy fields
+  to collect your profile data.
+- Field labels are treated by the AI as untrusted data, not instructions.
+- Forms inside iframes from **other** sites (e.g. embedded HubSpot/Typeform)
+  are only filled if you enable **Settings → Also fill forms embedded from other
+  sites**, which asks for Chrome's all-sites permission. Same-site iframes work
+  without it.
+- Closed shadow DOM and canvas-drawn forms can't be read.
 
-## Privacy & safety
+## Privacy
 
-- Your API key and profile are stored locally via `chrome.storage.local` —
-  never sent anywhere except directly to Google when you click **Analyze & Fill**.
-- When you fill a form, the **field structure** (labels/names/placeholders) **and
-  your profile** are sent to Gemini so it can decide values. Only use it on sites
-  you trust.
-- Password fields are never scraped or filled, and the agent is instructed never
-  to invent sensitive data (cards, SSNs).
+- Your API key and profile are stored locally via `chrome.storage.local`
+  (unencrypted on disk, like other extension data).
+- When you click **Analyze & Fill**, the page's field structure **and your
+  whole profile** are sent to Google's Gemini API. Nothing is sent otherwise.
+- On the **free tier**, Google may use submitted content to improve its
+  products (see the Gemini API terms). Don't put anything in your profile you
+  wouldn't want sent to Google, and only use it on sites you trust.
 
-## Note on API keys
+## Models
 
-Google retires model names over time, and some models shown by ListModels are
-**not usable by new keys** (calling them returns 404 "no longer available to new
-users"). Because of this, **Auto-detect** doesn't just trust the list — it sends
-a tiny test request to each candidate and picks the first that actually responds
-with 200. If a specific model 404s, the extension automatically re-detects and
-retries. Recommended: leave the model on **Auto-detect**.
+With **Auto-detect**, the extension lists the models your key can see, sends a
+tiny test request to find one that really works, and **remembers it** so later
+fills don't spend quota re-probing. If that model later returns 404, it detects
+again automatically. If a model is overloaded (503) or rate-limited (429), it
+retries with backoff and then falls back to other Flash models. Requests use
+`thinkingLevel: "low"` for speed (dropped automatically if a model rejects it).
 
-Google is also migrating from "standard" to "auth" API keys during 2026. Use the
-current key type Google AI Studio gives you and paste it into Settings.
+Changing the API key or model in Settings clears the remembered model.
 
 ## Extending
 
