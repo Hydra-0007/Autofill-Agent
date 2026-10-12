@@ -5,8 +5,11 @@ const PROFILE_FIELDS = [
   "company", "jobTitle", "dob", "extra",
 ];
 
+const ALL_SITES = { origins: ["<all_urls>"] };
+
 const statusEl = document.getElementById("status");
 const fillBtn = document.getElementById("fillBtn");
+const allFramesEl = document.getElementById("allFrames");
 
 // --- Tabs ---
 document.querySelectorAll(".tab").forEach((tab) => {
@@ -29,6 +32,7 @@ function load() {
     document.getElementById("apiKey").value = data.apiKey || "";
     document.getElementById("model").value = data.model || "auto";
   });
+  chrome.permissions.contains(ALL_SITES, (has) => (allFramesEl.checked = has));
 }
 
 function readProfile() {
@@ -51,24 +55,38 @@ function save(cb) {
     apiKey: document.getElementById("apiKey").value.trim(),
     model: document.getElementById("model").value,
   };
-  chrome.storage.local.set(payload, () => cb && cb(payload));
+  chrome.storage.local.get(["apiKey", "model"], (prev) => {
+    chrome.storage.local.set(payload, () => {
+      // A different key or model choice invalidates the auto-detected model.
+      if (prev.apiKey !== payload.apiKey || prev.model !== payload.model) {
+        chrome.storage.local.remove("resolvedModel");
+      }
+      cb && cb(payload);
+    });
+  });
 }
 
 document.getElementById("saveBtn").addEventListener("click", () => {
   save(() => flash("Saved \u2713"));
 });
 
+// --- Optional permission for cross-site iframes (must run in a user gesture) ---
+allFramesEl.addEventListener("change", () => {
+  if (allFramesEl.checked) {
+    chrome.permissions.request(ALL_SITES, (granted) => {
+      allFramesEl.checked = !!granted;
+      flash(granted ? "Embedded forms enabled \u2713" : "Permission not granted.", !granted);
+    });
+  } else {
+    chrome.permissions.remove(ALL_SITES, () => flash("Embedded forms disabled."));
+  }
+});
+
 // --- Analyze & Fill ---
-document.getElementById("fillBtn").addEventListener("click", () => {
+fillBtn.addEventListener("click", () => {
   save((payload) => {
-    if (!payload.apiKey) {
-      flash("Add your Gemini API key in Settings.", true);
-      return;
-    }
-    if (Object.keys(payload.profile).length === 0) {
-      flash("Fill in some profile details first.", true);
-      return;
-    }
+    if (!payload.apiKey) return flash("Add your Gemini API key in Settings.", true);
+    if (Object.keys(payload.profile).length === 0) return flash("Fill in some profile details first.", true);
 
     fillBtn.disabled = true;
     flash("Analyzing form\u2026");
@@ -79,18 +97,17 @@ document.getElementById("fillBtn").addEventListener("click", () => {
         fillBtn.disabled = false;
         return flash("No active tab.", true);
       }
-      chrome.tabs.sendMessage(tab.id, { type: "AI_AUTOFILL" }, (res) => {
+      chrome.runtime.sendMessage({ type: "FILL_TAB", tabId: tab.id }, (res) => {
         fillBtn.disabled = false;
-        if (chrome.runtime.lastError) {
-          return flash("Can't run on this page (try a normal website).", true);
+        if (chrome.runtime.lastError || !res) {
+          return flash("Something went wrong. Try again.", true);
         }
-        if (!res || !res.ok) {
-          return flash((res && res.error) || "Something went wrong.", true);
-        }
+        if (!res.ok) return flash(res.error || "Something went wrong.", true);
+        if (res.found === 0) return flash("No empty, visible form fields found on this page.", true);
         flash(
           res.filled > 0
-            ? `AI filled ${res.filled} field(s) \u2713`
-            : "AI found no fields to fill.",
+            ? `AI filled ${res.filled} field(s) \u2713 Please review before submitting.`
+            : "AI didn't find anything in your profile that matches these fields.",
           res.filled === 0
         );
       });
