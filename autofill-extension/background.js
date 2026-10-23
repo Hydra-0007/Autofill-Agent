@@ -7,15 +7,28 @@
 
 const GEMINI_BASE = "https://generativelanguage.googleapis.com/v1beta/models";
 
+// Preferred models, best first. Auto-detect tries these before anything else
+// the key can see, and fills fall back through them when a model is busy.
 const FALLBACK_MODELS = [
+  "gemini-3.8-flash",
   "gemini-3.6-flash",
-  "gemini-3.5-flash",
   "gemini-flash-latest",
   "gemini-flash-lite-latest",
   "gemini-3.5-flash-lite",
 ];
 
+// Listed models that can't handle a plain text + JSON request.
+const NOT_TEXT_RE =
+  /embedding|aqa|imagen|veo|tts|image|banana|lyria|robotics|transcribe|computer-use|deep-research|antigravity|omni|live|audio/i;
+
+const RETRYABLE = new Set([429, 500, 502, 503, 504]);
+const REQUEST_TIMEOUT_MS = 25000; // Chrome also stops the worker if one fetch takes over 30 s
+const PROBE_TIMEOUT_MS = 10000;
+const MODEL_CACHE_MS = 24 * 60 * 60 * 1000;
+const MAX_FIELDS = 150;
+
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+const timedFetch = (url, options, ms) => fetch(url, { ...options, signal: AbortSignal.timeout(ms) });
 
 // ------------------------------------------------------------------ prompt
 
@@ -27,10 +40,12 @@ Security:
 
 Filling rules:
 - Only answer a field when you're confident it asks for that piece of information. Otherwise leave it out.
-- kind "text": return the value. Respect "type": date -> YYYY-MM-DD, month -> YYYY-MM, number/tel -> digits as appropriate, email -> an email. Respect "maxlength" and "pattern" if present. Split or join names and addresses as needed (e.g. first name from full name).
-- kind "select": return the "value" of one of the provided options, matching by meaning (e.g. "United States" -> "US").
+- kind "text": return the value. Respect "type": date -> YYYY-MM-DD, month -> YYYY-MM, week -> YYYY-Www, time -> HH:MM (24-hour), datetime-local -> YYYY-MM-DDTHH:MM, number/tel -> digits as appropriate, email -> an email. Respect "maxlength" and "pattern" if present. Split or join names and addresses as needed (e.g. first name from full name).
+- Options have a "value" and, when it differs, a visible "text".
+- kind "select": return the "value" of one of the provided options, matching by meaning (e.g. "United States" -> "US"). If "truncated" is true, only some options are listed; if the right one isn't among them, return its visible text instead (e.g. "United States").
 - kind "radio-group": use "question" to understand the group, and return the "value" of the option to select.
-- kind "checkbox": return "true" only if the profile clearly says it should be ticked. Never tick terms, consent, privacy, marketing or newsletter boxes.
+- kind "checkbox": return "true" only if the profile clearly says it should be ticked. "group", if present, is the question the checkbox belongs to. Never tick terms, consent, privacy, marketing or newsletter boxes.
+- Never choose an option that accepts terms, gives consent, or opts in to marketing, newsletters or data sharing.
 - Each index at most once.`;
 
 const RESPONSE_SCHEMA = {
@@ -53,27 +68,27 @@ const RESPONSE_SCHEMA = {
 
 // ----------------------------------------------------------- model choice
 
-// Tiny real request: ListModels can report models that 404 on actual use.
-async function modelWorks(apiKey, model) {
-  try {
-    const resp = await fetch(`${GEMINI_BASE}/${model}:generateContent`, {
-      method: "POST",
-      headers: { "Content-Type": "application/json", "x-goog-api-key": apiKey },
-      body: JSON.stringify({
-        contents: [{ role: "user", parts: [{ text: "ping" }] }],
-        generationConfig: { maxOutputTokens: 1 },
-      }),
-    });
-    return resp.ok;
-  } catch {
-    return false;
-  }
+// A tiny request shaped like a real fill (system instruction + JSON output).
+// ListModels can report models that 404 on actual use, and some (e.g. Gemma)
+// answer a bare prompt but reject the features a fill needs.
+function probe(apiKey, model) {
+  return timedFetch(`${GEMINI_BASE}/${model}:generateContent`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json", "x-goog-api-key": apiKey },
+    body: JSON.stringify({
+      systemInstruction: { parts: [{ text: 'Reply with {"answers":[]}' }] },
+      contents: [{ role: "user", parts: [{ text: "ping" }] }],
+      generationConfig: { maxOutputTokens: 1, responseMimeType: "application/json" },
+    }),
+  }, PROBE_TIMEOUT_MS);
 }
+
 
 async function discoverModel(apiKey, exclude = []) {
   let listResp;
   try {
-    listResp = await fetch(GEMINI_BASE, { headers: { "x-goog-api-key": apiKey } });
+    // The default page size (50) no longer covers every model.
+    listResp = await timedFetch(`${GEMINI_BASE}?pageSize=1000`, { headers: { "x-goog-api-key": apiKey } }, PROBE_TIMEOUT_MS);
   } catch {
     return { error: "Network error while listing models." };
   }
@@ -89,7 +104,7 @@ async function discoverModel(apiKey, exclude = []) {
   const listed = (data.models || [])
     .filter((m) => (m.supportedGenerationMethods || []).includes("generateContent"))
     .map((m) => m.name.replace(/^models\//, ""))
-    .filter((n) => !/embedding|aqa|imagen|veo|tts|image|lyria|robotics|transcribe|computer-use|deep-research|antigravity|omni|live|audio/i.test(n))
+    .filter((n) => n.startsWith("gemini-") && !NOT_TEXT_RE.test(n))
     .filter((n) => !exclude.includes(n));
 
   const ordered = [
@@ -98,8 +113,23 @@ async function discoverModel(apiKey, exclude = []) {
     ...listed.filter((n) => !/flash/.test(n)),
   ];
 
+  const statuses = new Set();
   for (const model of ordered) {
-    if (await modelWorks(apiKey, model)) return { model };
+    try {
+      const resp = await probe(apiKey, model);
+      if (resp.ok) return { model };
+      statuses.add(resp.status);
+    } catch {
+      // A tiny request that times out means the network or the API is
+      // stalled; waiting on every other model too would take minutes.
+      statuses.add(0);
+      break;
+    }
+  }
+  // Busy or rate-limited models aren't a problem with the key, so say so.
+  if (statuses.has(429)) return { error: "Rate limited / free quota exceeded. Try again shortly." };
+  if ([...statuses].some((s) => s >= 500 || s === 0)) {
+    return { error: "Gemini is busy or unreachable right now. Please try again in a moment." };
   }
   return {
     error:
@@ -108,14 +138,33 @@ async function discoverModel(apiKey, exclude = []) {
   };
 }
 
+// The cache expires a day after a model was *detected*, not after it was last used.
+const rememberModel = (model) => chrome.storage.local.set({ resolvedModel: model, resolvedAt: Date.now() });
+const forgetModel = () => chrome.storage.local.remove(["resolvedModel", "resolvedAt"]);
+
+// A fallback answered because the cached model was busy or gone: use it next
+// time too, but keep the original expiry so the preferred model gets another
+// chance at the next daily re-detect.
+async function switchModel(model) {
+  const { resolvedModel, resolvedAt } = await chrome.storage.local.get(["resolvedModel", "resolvedAt"]);
+  if (resolvedModel === model) return;
+  await chrome.storage.local.set({ resolvedModel: model, resolvedAt: resolvedAt ?? Date.now() });
+}
+
 // In "auto" mode, reuse the last model that worked instead of re-probing on
 // every fill (which burns free-tier quota and adds seconds of latency).
+// Detect again once a day, so a fallback picked while the best model was busy
+// doesn't stick forever.
 async function resolveAutoModel(apiKey, exclude = []) {
-  const { resolvedModel } = await chrome.storage.local.get("resolvedModel");
-  if (resolvedModel && !exclude.includes(resolvedModel)) return { model: resolvedModel };
+  const { resolvedModel, resolvedAt = 0 } = await chrome.storage.local.get(["resolvedModel", "resolvedAt"]);
+  const usable = resolvedModel && !exclude.includes(resolvedModel);
+  if (usable && Date.now() - resolvedAt < MODEL_CACHE_MS) return { model: resolvedModel };
   const found = await discoverModel(apiKey, exclude);
-  if (found.model) await chrome.storage.local.set({ resolvedModel: found.model });
-  return found;
+  if (found.model) {
+    await rememberModel(found.model);
+    return found;
+  }
+  return usable ? { model: resolvedModel } : found; // stale beats nothing
 }
 
 // ------------------------------------------------------------- API calls
@@ -129,8 +178,9 @@ function buildBody(profile, fields, withThinking) {
         parts: [{ text: "PROFILE:\n" + JSON.stringify(profile) + "\n\nFIELDS:\n" + JSON.stringify(fields) }],
       },
     ],
+    // No temperature: Gemini 3.6+ ignores it, Google says future models will
+    // reject it with a 400, and values below 1.0 can make Gemini 3 loop.
     generationConfig: {
-      temperature: 0,
       responseMimeType: "application/json",
       responseSchema: RESPONSE_SCHEMA,
     },
@@ -140,16 +190,16 @@ function buildBody(profile, fields, withThinking) {
   return body;
 }
 
-async function requestOnce(apiKey, model, profile, fields, withThinking) {
-  return fetch(`${GEMINI_BASE}/${model}:generateContent`, {
+function requestOnce(apiKey, model, profile, fields, withThinking) {
+  return timedFetch(`${GEMINI_BASE}/${model}:generateContent`, {
     method: "POST",
     headers: { "Content-Type": "application/json", "x-goog-api-key": apiKey },
     body: JSON.stringify(buildBody(profile, fields, withThinking)),
-  });
+  }, REQUEST_TIMEOUT_MS);
 }
 
-// Retry on 503 (overloaded) / 429 (rate limit) with backoff. If a model
-// rejects thinkingConfig (400), retry once without it.
+// Retry transient errors (overloaded, rate-limited, 5xx) with backoff. If a
+// model rejects thinkingConfig (400), retry once without it.
 async function requestWithRetry(apiKey, model, profile, fields, attempts = 3) {
   let withThinking = true;
   let resp;
@@ -163,8 +213,8 @@ async function requestWithRetry(apiKey, model, profile, fields, attempts = 3) {
         continue;
       }
     }
-    if (resp.status !== 503 && resp.status !== 429) return resp;
-    if (i < attempts - 1) await sleep(700 * (i + 1));
+    if (!RETRYABLE.has(resp.status)) return resp;
+    if (i < attempts - 1) await sleep(700 * (i + 1) + Math.random() * 300);
   }
   return resp;
 }
@@ -181,14 +231,11 @@ async function describeError(resp) {
   if (s === 404) return "No supported model found for this key. Try the 'Auto-detect' option.";
   if (s === 429) return "Rate limited / free quota exceeded. Try again shortly.";
   if (s === 503) return "All models are busy right now (503). Please try again in a moment.";
+  if (s >= 500) return `Gemini had a temporary problem (${s}). Please try again in a moment.`;
   return `Gemini error ${s}. ${msg}`;
 }
 
-async function callGemini(fields) {
-  const { profile, apiKey, model } = await chrome.storage.local.get(["profile", "apiKey", "model"]);
-  if (!apiKey) return { ok: false, error: "No Gemini API key set." };
-  if (!profile || Object.keys(profile).length === 0) return { ok: false, error: "No profile saved." };
-
+async function callGemini({ apiKey, model, profile }, fields) {
   const auto = !model || model === "auto";
   let primary = model;
   if (auto) {
@@ -198,7 +245,7 @@ async function callGemini(fields) {
   }
 
   const tried = [];
-  let queue = [primary, ...FALLBACK_MODELS.filter((m) => m !== primary)];
+  const queue = [primary, ...FALLBACK_MODELS.filter((m) => m !== primary)];
   let resp;
   let rediscovered = false;
 
@@ -208,23 +255,32 @@ async function callGemini(fields) {
     tried.push(m);
     try {
       resp = await requestWithRetry(apiKey, m, profile, fields);
-    } catch {
-      return { ok: false, error: "Network error contacting Gemini." };
+    } catch (e) {
+      if (e?.name === "TimeoutError") {
+        return {
+          ok: false,
+          error: `Gemini didn't answer within ${REQUEST_TIMEOUT_MS / 1000} seconds. Try again, or pick a lighter model in Settings.`,
+        };
+      }
+      return { ok: false, error: "Network error contacting Gemini. Check your connection." };
     }
     if (resp.ok) {
-      if (auto) await chrome.storage.local.set({ resolvedModel: m });
+      if (auto && m !== primary) await switchModel(m);
       break;
     }
     if (resp.status === 404 && auto && !rediscovered) {
       // The cached model has gone away; find a new one before falling back.
       rediscovered = true;
-      await chrome.storage.local.remove("resolvedModel");
+      await forgetModel();
       const found = await discoverModel(apiKey, tried);
       if (found.model) queue.unshift(found.model);
       continue;
     }
-    if (resp.status === 503 || resp.status === 429 || resp.status === 404) continue;
-    break; // hard error (bad key, bad request) — don't keep hammering
+    if (resp.status === 404 || RETRYABLE.has(resp.status)) continue;
+    // Hard error (bad key, bad request): don't keep hammering, and don't keep
+    // reusing an auto-detected model that the API rejects.
+    if (auto) await forgetModel();
+    break;
   }
 
   if (!resp.ok) return { ok: false, error: await describeError(resp) };
@@ -235,15 +291,23 @@ async function callGemini(fields) {
   } catch {
     return { ok: false, error: "Could not parse Gemini response." };
   }
-  const raw = (data?.candidates?.[0]?.content?.parts || [])
+  const candidate = data?.candidates?.[0];
+  const raw = (candidate?.content?.parts || [])
     .filter((p) => !p.thought)
     .map((p) => p.text || "")
-    .join("") || "{}";
+    .join("");
+  if (!raw) {
+    const why = data?.promptFeedback?.blockReason || candidate?.finishReason;
+    return { ok: false, error: `Gemini returned no answer${why && why !== "STOP" ? ` (${why})` : ""}. Try again.` };
+  }
 
   let parsed;
   try {
     parsed = JSON.parse(raw);
   } catch {
+    if (candidate.finishReason === "MAX_TOKENS") {
+      return { ok: false, error: "Gemini's answer was cut off. Click into the form you want filled and try again." };
+    }
     return { ok: false, error: "AI returned invalid JSON." };
   }
 
@@ -283,6 +347,12 @@ async function runInFrames(tabId, func, args, frameIds) {
 }
 
 async function fillTab(tabId) {
+  const settings = await chrome.storage.local.get(["profile", "apiKey", "model"]);
+  if (!settings.apiKey) return { ok: false, error: "Add your Gemini API key in the extension's Settings tab." };
+  if (!settings.profile || Object.keys(settings.profile).length === 0) {
+    return { ok: false, error: "Fill in your profile in the extension first." };
+  }
+
   try {
     await inject(tabId);
   } catch {
@@ -292,20 +362,22 @@ async function fillTab(tabId) {
     };
   }
 
-  // Collect from every frame and give each field a global index.
-  const results = await runInFrames(tabId, () => window.__aiAutofill?.collect() || [], []);
+  // Collect from every frame and give each field a global index. The fill id
+  // ties the answers to this collection, so they can't land on a newer one.
+  const fillId = crypto.randomUUID();
+  const results = await runInFrames(tabId, (id) => window.__aiAutofill?.collect(id) || [], [fillId]);
   const fields = [];
   const routing = []; // global index -> { frameId, local }
   for (const { frameId, result } of results || []) {
     for (const d of result || []) {
-      if (fields.length >= 150) break;
+      if (fields.length >= MAX_FIELDS) break;
       routing.push({ frameId, local: d.index });
       fields.push({ ...d, index: routing.length - 1 });
     }
   }
   if (!fields.length) return { ok: true, filled: 0, found: 0 };
 
-  const ai = await callGemini(fields);
+  const ai = await callGemini(settings, fields);
   if (!ai.ok) return ai;
 
   // Group answers by frame and apply.
@@ -319,7 +391,7 @@ async function fillTab(tabId) {
   let filled = 0;
   for (const [frameId, answers] of perFrame) {
     try {
-      const [res] = await runInFrames(tabId, (a) => window.__aiAutofill?.apply(a) || 0, [answers], [frameId]);
+      const [res] = await runInFrames(tabId, (a, id) => window.__aiAutofill?.apply(a, id) || 0, [answers, fillId], [frameId]);
       filled += res?.result || 0;
     } catch {
       // Frame navigated away or was removed; skip it.
@@ -328,12 +400,107 @@ async function fillTab(tabId) {
   return { ok: true, filled, found: fields.length };
 }
 
+function summarize(res) {
+  if (!res.ok) return res.error || "Something went wrong.";
+  if (!res.found) return "No empty, visible form fields found on this page.";
+  if (!res.filled) return "AI didn't find anything in your profile that matches these fields.";
+  return `AI filled ${res.filled} field${res.filled === 1 ? "" : "s"} \u2713 Please review before submitting.`;
+}
+
+// Is a popup showing this tab? The popup always belongs to the active tab of
+// its window, so a popup opened on another tab doesn't count.
+async function popupOpenFor(tabId) {
+  try {
+    const [tab, popups] = await Promise.all([
+      chrome.tabs.get(tabId),
+      chrome.runtime.getContexts({ contextTypes: ["POPUP"] }),
+    ]);
+    return tab.active && popups.some((c) => c.windowId === tab.windowId || c.windowId < 0);
+  } catch {
+    return false;
+  }
+}
+
+async function showToast(tabId, res) {
+  try {
+    await chrome.scripting.executeScript({ target: { tabId }, files: ["content.js"] });
+    await chrome.scripting.executeScript({
+      target: { tabId },
+      func: (msg, isError) => window.__aiAutofill?.toast?.(msg, isError),
+      args: [res.message, !res.ok || !res.filled],
+    });
+  } catch {
+    // Chrome doesn't let extensions touch this page (chrome://, Web Store).
+  }
+}
+
+// One fill per tab at a time: a second collect() would replace the field list
+// the first fill's answers refer to.
+const running = new Set();
+
+async function startFill(tabId) {
+  if (running.has(tabId)) {
+    return { ok: false, busy: true, error: "Already filling this page\u2026", message: "Already filling this page\u2026" };
+  }
+  running.add(tabId);
+  // Chrome stops a worker after 30 s without an extension event or API call,
+  // and a pending fetch doesn't count. Retries and fallbacks can take longer,
+  // and nothing else keeps the worker alive after the popup closes or for
+  // shortcut fills, so make a cheap API call until the fill is done.
+  const keepAlive = setInterval(() => chrome.runtime.getPlatformInfo(), 20000);
+  let res;
+  try {
+    res = await fillTab(tabId);
+  } catch (e) {
+    res = { ok: false, error: "Unexpected error: " + (e?.message || String(e)) };
+  } finally {
+    clearInterval(keepAlive);
+    running.delete(tabId);
+  }
+  res.message = summarize(res);
+  // Tell an open popup (it may have been closed and reopened mid-fill), or
+  // show the result on the page if nobody is looking at the popup.
+  chrome.runtime.sendMessage({ type: "FILL_DONE", tabId, result: res }).catch(() => {});
+  if (!(await popupOpenFor(tabId))) await showToast(tabId, res);
+  return res;
+}
+
+async function testConnection() {
+  const { apiKey, model } = await chrome.storage.local.get(["apiKey", "model"]);
+  if (!apiKey) return { ok: false, error: "Add your Gemini API key first." };
+  if (!model || model === "auto") {
+    const found = await discoverModel(apiKey);
+    if (found.error) return { ok: false, error: found.error };
+    await rememberModel(found.model);
+    return { ok: true, model: found.model };
+  }
+  try {
+    const resp = await probe(apiKey, model);
+    return resp.ok ? { ok: true, model } : { ok: false, error: await describeError(resp) };
+  } catch (e) {
+    return { ok: false, error: e?.name === "TimeoutError" ? "Gemini didn't respond. Try again." : "Network error contacting Gemini." };
+  }
+}
+
 chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
-  // Only the popup (an extension page, so no sender.tab) may start a fill.
-  if (msg?.type === "FILL_TAB" && Number.isInteger(msg.tabId) && !sender.tab && sender.id === chrome.runtime.id) {
-    fillTab(msg.tabId)
+  // Only the popup (an extension page, so no sender.tab) may use these.
+  if (sender.id !== chrome.runtime.id || sender.tab) return;
+  const reply = (promise) => {
+    promise
       .catch((e) => ({ ok: false, error: "Unexpected error: " + (e?.message || String(e)) }))
       .then(sendResponse);
     return true; // async
+  };
+  if (msg?.type === "FILL_TAB" && Number.isInteger(msg.tabId)) return reply(startFill(msg.tabId));
+  if (msg?.type === "FILL_STATUS" && Number.isInteger(msg.tabId)) {
+    sendResponse({ running: running.has(msg.tabId) });
+    return;
   }
+  if (msg?.type === "TEST_CONNECTION") return reply(testConnection());
+});
+
+// Keyboard shortcut (Alt+Shift+F by default). Like clicking the toolbar
+// button, it grants activeTab for the current tab.
+chrome.commands.onCommand.addListener((command, tab) => {
+  if (command === "fill-form" && Number.isInteger(tab?.id)) startFill(tab.id);
 });
