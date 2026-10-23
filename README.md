@@ -37,13 +37,17 @@ with one click.
 | `popup.html/.css/.js` | Profile + Settings (API key, model, test connection, iframe option) + "Analyze & Fill" |
 | `content.js` | Collects fields and applies the AI's answers (injected on click) |
 | `background.js` | Service worker: orchestrates the fill and calls the Gemini API |
-| `icons/` | Toolbar icons (drawn by `tools/make-icons.js`: `node tools/make-icons.js`) |
+| `icons/` | Toolbar icons |
+| `tools/make-icons.js` | Redraws the icons (`node tools/make-icons.js`). For development only, not part of the extension |
+
+To publish on the Chrome Web Store, zip the extension files without `tools/` and `.git/`.
 
 ## Setup
 
 1. Get a **free** Gemini API key: https://aistudio.google.com/apikey
 2. Open Chrome → `chrome://extensions` → enable **Developer mode**.
-3. **Load unpacked** → select the `autofill-extension` folder.
+3. **Load unpacked** → select the folder you cloned or downloaded this repo
+   into (the one with `manifest.json`).
 4. Click the extension icon → **Settings** → paste your key, leave the model on
    **Auto-detect** (recommended) → **Test connection**.
 5. Fill in your details on the **Profile** tab. Everything saves as you type.

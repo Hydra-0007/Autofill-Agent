@@ -1,11 +1,11 @@
 // Draws the extension icons (form lines + AI sparkle on an indigo tile) and
-// writes autofill-extension/icons/icon{16,48,128}.png. No dependencies.
+// writes icons/icon{16,48,128}.png. No dependencies.
 // Usage: node tools/make-icons.js
 const fs = require("fs");
 const path = require("path");
 const zlib = require("zlib");
 
-const OUT = path.join(__dirname, "..", "autofill-extension", "icons");
+const OUT = path.join(__dirname, "..", "icons");
 const SS = 4; // supersampling per axis, for smooth edges
 
 const hex = (h) => [1, 3, 5].map((i) => parseInt(h.slice(i, i + 2), 16));
