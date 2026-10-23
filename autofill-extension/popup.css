@@ -91,3 +91,26 @@ button {
 
 label.check { display: flex; align-items: center; gap: 8px; }
 label.check input { width: auto; margin: 0; }
+
+.block { display: block; width: 100%; margin: 0 0 12px; }
+.secondary:disabled { color: #9ca3af; cursor: default; }
+
+.footnote { margin: 6px 0 0; font-size: 0.68rem; color: #9ca3af; text-align: center; }
+.tiny:empty, .footnote:empty { display: none; }
+[hidden] { display: none !important; }
+
+.profile-bar { display: flex; gap: 8px; align-items: flex-end; }
+.profile-bar .grow { flex: 1; }
+.small { flex: none; padding: 7px 10px; margin-bottom: 10px; font-size: 0.75rem; }
+.danger, .danger:hover { background: #fee2e2; color: #b91c1c; }
+
+.link {
+  display: block;
+  flex: none;
+  margin: 4px auto 0;
+  padding: 2px 6px;
+  background: none;
+  color: #4f46e5;
+  font-size: 0.75rem;
+  text-decoration: underline;
+}
