@@ -44,6 +44,7 @@ Filling rules:
 - Options have a "value" and, when it differs, a visible "text".
 - kind "select": return the "value" of one of the provided options, matching by meaning (e.g. "United States" -> "US"). If "truncated" is true, only some options are listed; if the right one isn't among them, return its visible text instead (e.g. "United States").
 - kind "radio-group": use "question" to understand the group, and return the "value" of the option to select.
+- kind "combobox": a custom dropdown whose options aren't listed. Return the visible text of the option to pick, the way a person would type it into the dropdown (e.g. "United States", "California", "Female").
 - kind "checkbox": return "true" only if the profile clearly says it should be ticked. "group", if present, is the question the checkbox belongs to. Never tick terms, consent, privacy, marketing or newsletter boxes.
 - Never choose an option that accepts terms, gives consent, or opts in to marketing, newsletters or data sharing.
 - Each index at most once.`;
@@ -346,11 +347,24 @@ async function runInFrames(tabId, func, args, frameIds) {
   }
 }
 
+// The profile picked in the popup. Before profiles existed there was a single
+// "profile" key; it's still read until the popup migrates it.
+async function activeProfile() {
+  const { profiles, activeProfileId, profile } = await chrome.storage.local.get(["profiles", "activeProfileId", "profile"]);
+  if (Array.isArray(profiles) && profiles.length) {
+    const p = profiles.find((x) => x.id === activeProfileId) || profiles[0];
+    return { data: p.data || {}, name: p.name, many: profiles.length > 1 };
+  }
+  return { data: profile || {}, name: "", many: false };
+}
+
 async function fillTab(tabId) {
-  const settings = await chrome.storage.local.get(["profile", "apiKey", "model"]);
+  const settings = await chrome.storage.local.get(["apiKey", "model"]);
+  const prof = await activeProfile();
+  settings.profile = prof.data;
   if (!settings.apiKey) return { ok: false, error: "Add your Gemini API key in the extension's Settings tab." };
-  if (!settings.profile || Object.keys(settings.profile).length === 0) {
-    return { ok: false, error: "Fill in your profile in the extension first." };
+  if (Object.keys(settings.profile).length === 0) {
+    return { ok: false, error: `Fill in your${prof.many ? ` "${prof.name}"` : ""} profile in the extension first.` };
   }
 
   try {
@@ -391,20 +405,49 @@ async function fillTab(tabId) {
   let filled = 0;
   for (const [frameId, answers] of perFrame) {
     try {
+      // apply() is async: custom dropdowns have to be opened and clicked.
       const [res] = await runInFrames(tabId, (a, id) => window.__aiAutofill?.apply(a, id) || 0, [answers, fillId], [frameId]);
       filled += res?.result || 0;
     } catch {
       // Frame navigated away or was removed; skip it.
     }
   }
-  return { ok: true, filled, found: fields.length };
+  return { ok: true, filled, found: fields.length, profileName: prof.many ? prof.name : "" };
 }
+
+const plural = (n, word) => `${n} ${word}${n === 1 ? "" : "s"}`;
 
 function summarize(res) {
   if (!res.ok) return res.error || "Something went wrong.";
   if (!res.found) return "No empty, visible form fields found on this page.";
   if (!res.filled) return "AI didn't find anything in your profile that matches these fields.";
-  return `AI filled ${res.filled} field${res.filled === 1 ? "" : "s"} \u2713 Please review before submitting.`;
+  const from = res.profileName ? ` from "${res.profileName}"` : "";
+  return `AI filled ${plural(res.filled, "field")}${from} \u2713 Please review before submitting.`;
+}
+
+// Revert the last fill in every frame of the tab.
+async function undoTab(tabId) {
+  const n = { undone: 0, kept: 0, stuck: 0 };
+  try {
+    const results = await runInFrames(tabId, () => window.__aiAutofill?.undo?.() ?? null, []);
+    for (const { result } of results || []) for (const k in n) n[k] += result?.[k] || 0;
+  } catch {
+    return { ok: false, message: "Can't undo on this page." };
+  }
+  let message = n.undone ? `Undid ${plural(n.undone, "field")}.` : "Nothing to undo.";
+  if (n.stuck) message += ` ${plural(n.stuck, "field")} can't be cleared automatically; change ${n.stuck === 1 ? "it" : "them"} by hand.`;
+  if (n.kept) message += ` Left ${plural(n.kept, "field")} you changed since.`;
+  return { ok: true, ...n, message };
+}
+
+// How many fields the last fill on this tab could still undo.
+async function undoableCount(tabId) {
+  try {
+    const results = await runInFrames(tabId, () => window.__aiAutofill?.undoable?.() || 0, []);
+    return (results || []).reduce((n, { result }) => n + (result || 0), 0);
+  } catch {
+    return 0;
+  }
 }
 
 // Is a popup showing this tab? The popup always belongs to the active tab of
@@ -426,8 +469,8 @@ async function showToast(tabId, res) {
     await chrome.scripting.executeScript({ target: { tabId }, files: ["content.js"] });
     await chrome.scripting.executeScript({
       target: { tabId },
-      func: (msg, isError) => window.__aiAutofill?.toast?.(msg, isError),
-      args: [res.message, !res.ok || !res.filled],
+      func: (msg, isError, canUndo) => window.__aiAutofill?.toast?.(msg, isError, canUndo),
+      args: [res.message, !res.ok || !res.filled, res.ok && res.filled > 0],
     });
   } catch {
     // Chrome doesn't let extensions touch this page (chrome://, Web Store).
@@ -483,18 +526,33 @@ async function testConnection() {
 }
 
 chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
-  // Only the popup (an extension page, so no sender.tab) may use these.
-  if (sender.id !== chrome.runtime.id || sender.tab) return;
+  if (sender.id !== chrome.runtime.id) return;
   const reply = (promise) => {
     promise
       .catch((e) => ({ ok: false, error: "Unexpected error: " + (e?.message || String(e)) }))
       .then(sendResponse);
     return true; // async
   };
+  // The Undo button on the in-page toast (top frame of the filled tab). It
+  // can only undo the extension's own last fill on that tab.
+  if (sender.tab) {
+    if (msg?.type !== "UNDO_TAB" || sender.frameId !== 0) return; // nothing else may come from a page
+    if (running.has(sender.tab.id)) return reply(Promise.resolve({ ok: false, message: "Wait for the fill to finish." }));
+    return reply(undoTab(sender.tab.id));
+  }
+  // From here on: the popup (an extension page, so no sender.tab).
   if (msg?.type === "FILL_TAB" && Number.isInteger(msg.tabId)) return reply(startFill(msg.tabId));
   if (msg?.type === "FILL_STATUS" && Number.isInteger(msg.tabId)) {
-    sendResponse({ running: running.has(msg.tabId) });
-    return;
+    const tabId = msg.tabId;
+    return reply(
+      running.has(tabId)
+        ? Promise.resolve({ running: true, undoable: 0 })
+        : undoableCount(tabId).then((undoable) => ({ running: false, undoable }))
+    );
+  }
+  if (msg?.type === "UNDO_TAB" && Number.isInteger(msg.tabId)) {
+    if (running.has(msg.tabId)) return reply(Promise.resolve({ ok: false, message: "Wait for the fill to finish." }));
+    return reply(undoTab(msg.tabId));
   }
   if (msg?.type === "TEST_CONNECTION") return reply(testConnection());
 });

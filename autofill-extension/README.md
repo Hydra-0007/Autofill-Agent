@@ -3,8 +3,10 @@
 An AI **agent** that reads any web form, figures out what each field is asking
 for, and fills it from your saved profile — using **Google Gemini (free tier)**.
 Unlike keyword matching, the AI *reasons* about each field, so it handles
-unusual, differently named, and brand-new fields, including dropdowns, radio
-groups, and checkboxes.
+unusual, differently named, and brand-new fields, including dropdowns (native
+and custom ones like React-Select, MUI, Radix/shadcn and Select2), radio groups,
+and checkboxes. Keep several profiles (e.g. Personal and Work), and undo a fill
+with one click.
 
 ## How it works
 
@@ -22,6 +24,9 @@ groups, and checkboxes.
    schema and gets back field index -> value.
 6. content.js applies each answer, firing focus/input/change/blur events so
    React/Vue/Angular register them, and briefly highlights what it filled.
+   Custom dropdowns are opened, filtered by typing where possible, and the
+   option with the AI's text is clicked. A choice only counts if the widget
+   then shows it.
 ```
 
 ## Files
@@ -32,7 +37,7 @@ groups, and checkboxes.
 | `popup.html/.css/.js` | Profile + Settings (API key, model, test connection, iframe option) + "Analyze & Fill" |
 | `content.js` | Collects fields and applies the AI's answers (injected on click) |
 | `background.js` | Service worker: orchestrates the fill and calls the Gemini API |
-| `icons/` | Toolbar icons |
+| `icons/` | Toolbar icons (drawn by `tools/make-icons.js`: `node tools/make-icons.js`) |
 
 ## Setup
 
@@ -42,6 +47,10 @@ groups, and checkboxes.
 4. Click the extension icon → **Settings** → paste your key, leave the model on
    **Auto-detect** (recommended) → **Test connection**.
 5. Fill in your details on the **Profile** tab. Everything saves as you type.
+   To keep another set of details (say, Work), pick **+ New profile…** in the
+   profile dropdown, give it a name and fill it in. Whichever profile is
+   selected there is the one used for filling. **Delete** removes the selected
+   profile (click twice to confirm).
 
 ## Usage
 
@@ -52,6 +61,13 @@ groups, and checkboxes.
 - Filled fields flash with a purple outline. **Review them before submitting.**
 - If the popup isn't open when the fill finishes, the result appears briefly
   in the corner of the page. Only one fill runs per tab at a time.
+- Custom dropdowns take a moment each. If you type or click while that's
+  happening, the remaining dropdowns are skipped so your input isn't lost, and
+  focus goes back to where you were.
+- **Undo**: click **Undo** on that notice, or **Undo last fill** in the popup,
+  to empty what the last fill on the page put in. Fields you changed since are
+  left alone. Some custom dropdowns have no way to be emptied again (no clear
+  button); the message tells you how many to change by hand.
 
 ## What it will and won't do
 
@@ -74,14 +90,22 @@ groups, and checkboxes.
   are only filled if you enable **Settings → Also fill forms embedded from other
   sites**, which asks for Chrome's all-sites permission. Same-site iframes work
   without it.
+- Custom dropdowns (anything with `role="combobox"`) are filled by picking
+  the option whose text matches the AI's answer. Dropdowns that already show
+  a choice, consent/newsletter dropdowns, and site search boxes are left alone.
+  Free-text lookups (address, company) keep the typed text if no suggestion
+  matches exactly, instead of picking a different address. Select2/selectWoo
+  (e.g. WooCommerce checkout) and Chosen are filled through their real
+  `<select>`, but only when their widget is visible and shows the choice.
 - Closed shadow DOM and canvas-drawn forms can't be read.
 
 ## Privacy
 
-- Your API key and profile are stored locally via `chrome.storage.local`
+- Your API key and profiles are stored locally via `chrome.storage.local`
   (unencrypted on disk, like other extension data).
-- When you click **Analyze & Fill**, the page's field structure **and your
-  whole profile** are sent to Google's Gemini API. Nothing is sent otherwise.
+- When you click **Analyze & Fill**, the page's field structure **and the
+  whole selected profile** are sent to Google's Gemini API. Other profiles
+  aren't sent. Nothing is sent otherwise.
 - On the **free tier**, Google may use submitted content to improve its
   products (see the Gemini API terms). Don't put anything in your profile you
   wouldn't want sent to Google, and only use it on sites you trust.
@@ -109,5 +133,8 @@ Changing the API key or model in Settings clears the remembered model.
 
 - Add more profile inputs in `popup.html` and include their ids in
   `PROFILE_FIELDS` in `popup.js` — the AI automatically uses any profile keys.
+  Profiles are stored as `profiles: [{ id, name, data }]` plus
+  `activeProfileId`. Data saved by older versions under `profile` is moved
+  into a "Personal" profile the first time the popup opens.
 - After editing files, click the reload icon on the extension card in
   `chrome://extensions`.

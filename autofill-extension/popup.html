@@ -17,6 +17,13 @@
 
     <!-- PROFILE TAB -->
     <section id="tab-profile" class="tab-panel active">
+      <div class="profile-bar">
+        <label class="grow">Profile used for filling
+          <select id="profileSelect"></select>
+        </label>
+        <button type="button" id="deleteProfile" class="secondary small" title="Delete this profile">Delete</button>
+      </div>
+      <label>Profile name<input type="text" id="profileName" placeholder="e.g. Personal, Work" /></label>
       <label>Full name<input type="text" id="name" placeholder="Jane Doe" /></label>
       <label>First name<input type="text" id="firstName" placeholder="Jane" /></label>
       <label>Last name<input type="text" id="lastName" placeholder="Doe" /></label>
@@ -68,6 +75,7 @@
       <button type="button" id="fillBtn" class="primary">Analyze &amp; Fill</button>
     </div>
     <p id="status" class="status" role="status"></p>
+    <button type="button" id="undoBtn" class="link" hidden>Undo last fill</button>
     <p id="shortcutHint" class="footnote"></p>
   </div>
   <script src="popup.js"></script>

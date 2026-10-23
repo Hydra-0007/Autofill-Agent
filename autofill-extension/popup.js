@@ -14,8 +14,18 @@ const testBtn = $("testBtn");
 const modelEl = $("model");
 const allFramesEl = $("allFrames");
 
+const profileSelect = $("profileSelect");
+const deleteBtn = $("deleteProfile");
+const undoBtn = $("undoBtn");
+const NEW_PROFILE = "__new__";
+
 let loaded = false; // don't save (and wipe) anything before the saved data is shown
 let activeTabId = null;
+let profiles = []; // [{ id, name, data: { firstName, ... } }]
+let activeId = null;
+
+const newId = () => crypto.randomUUID();
+const activeProfile = () => profiles.find((p) => p.id === activeId) || profiles[0];
 
 // --- Tabs ---
 document.querySelectorAll(".tab").forEach((tab) => {
@@ -27,14 +37,71 @@ document.querySelectorAll(".tab").forEach((tab) => {
   });
 });
 
+// --- Profiles ---
+function renderProfiles() {
+  const p = activeProfile();
+  profileSelect.replaceChildren(
+    ...profiles.map((x) => new Option(x.name || "Unnamed profile", x.id)),
+    new Option("+ New profile\u2026", NEW_PROFILE)
+  );
+  profileSelect.value = p.id;
+  $("profileName").value = p.name || "";
+  PROFILE_FIELDS.forEach((f) => {
+    const el = $(f);
+    if (el) el.value = p.data?.[f] || "";
+  });
+  deleteBtn.disabled = profiles.length < 2;
+  resetDelete();
+}
+
+profileSelect.addEventListener("change", () => {
+  if (profileSelect.value === NEW_PROFILE) {
+    const p = { id: newId(), name: `Profile ${profiles.length + 1}`, data: {} };
+    profiles.push(p);
+    activeId = p.id;
+    renderProfiles();
+    save(() => flash(`Created "${p.name}". Rename it and fill in its details.`));
+    $("profileName").focus();
+    $("profileName").select();
+    return;
+  }
+  activeId = profileSelect.value;
+  renderProfiles();
+  save(() => flash(`Using "${activeProfile().name}" for filling.`));
+});
+
+// Deleting takes a second click to confirm.
+let deleteTimer = null;
+function resetDelete() {
+  clearTimeout(deleteTimer);
+  deleteBtn.textContent = "Delete";
+  deleteBtn.classList.remove("danger");
+}
+deleteBtn.addEventListener("click", () => {
+  if (profiles.length < 2) return;
+  if (!deleteBtn.classList.contains("danger")) {
+    deleteBtn.textContent = "Sure?";
+    deleteBtn.classList.add("danger");
+    deleteTimer = setTimeout(resetDelete, 3000);
+    return;
+  }
+  const gone = activeProfile();
+  profiles = profiles.filter((p) => p.id !== gone.id);
+  activeId = profiles[0].id;
+  renderProfiles();
+  save(() => flash(`Deleted "${gone.name}".`));
+});
+
 // --- Load saved data ---
 function load() {
-  chrome.storage.local.get(["profile", "apiKey", "model", "resolvedModel"], (data) => {
-    const profile = data.profile || {};
-    PROFILE_FIELDS.forEach((f) => {
-      const el = $(f);
-      if (el) el.value = profile[f] || "";
-    });
+  chrome.storage.local.get(["profiles", "activeProfileId", "profile", "apiKey", "model", "resolvedModel"], (data) => {
+    profiles = Array.isArray(data.profiles) ? data.profiles.filter((p) => p && p.id) : [];
+    if (!profiles.length) {
+      // Older versions kept a single profile under "profile".
+      profiles = [{ id: newId(), name: "Personal", data: data.profile || {} }];
+    }
+    activeId = profiles.some((p) => p.id === data.activeProfileId) ? data.activeProfileId : profiles[0].id;
+    renderProfiles();
     $("apiKey").value = data.apiKey || "";
     const model = data.model || "auto";
     // Keep a model picked in an older version even if it's no longer listed.
@@ -42,6 +109,9 @@ function load() {
     modelEl.value = model;
     showModelInfo(data.resolvedModel);
     loaded = true;
+    if (!Array.isArray(data.profiles)) {
+      save(() => chrome.storage.local.remove("profile")); // finish the migration
+    }
   });
   chrome.permissions.contains(ALL_SITES, (has) => (allFramesEl.checked = has));
 
@@ -56,7 +126,9 @@ function load() {
     if (!tab) return;
     activeTabId = tab.id;
     chrome.runtime.sendMessage({ type: "FILL_STATUS", tabId: tab.id }, (st) => {
-      if (chrome.runtime.lastError || !st?.running) return;
+      if (chrome.runtime.lastError || !st) return;
+      undoBtn.hidden = !st.undoable;
+      if (!st.running) return;
       fillBtn.disabled = true;
       flash("Analyzing form\u2026");
     });
@@ -79,6 +151,7 @@ function flash(msg, isError = false) {
 
 function showResult(res) {
   flash(res.message || res.error || "Something went wrong.", !res.ok || !res.filled);
+  if (res.ok && res.filled) undoBtn.hidden = false;
 }
 
 function showModelInfo(resolved) {
@@ -87,8 +160,13 @@ function showModelInfo(resolved) {
 
 function save(cb) {
   if (!loaded) return;
+  // The form always shows the active profile, so write the form back into it.
+  const p = activeProfile();
+  p.data = readProfile();
+  p.name = $("profileName").value.trim() || "Unnamed profile";
   const payload = {
-    profile: readProfile(),
+    profiles,
+    activeProfileId: p.id,
     apiKey: $("apiKey").value.trim(),
     model: modelEl.value,
   };
@@ -98,7 +176,7 @@ function save(cb) {
       if (prev.apiKey !== payload.apiKey || prev.model !== payload.model) {
         chrome.storage.local.remove(["resolvedModel", "resolvedAt"]);
       }
-      cb && cb(payload);
+      cb && cb({ ...payload, profile: p.data });
     });
   });
 }
@@ -107,6 +185,23 @@ function save(cb) {
 // you click anywhere else.
 document.querySelectorAll("#tab-profile input, #tab-profile textarea, #apiKey, #model").forEach((el) => {
   el.addEventListener("input", () => save());
+});
+
+$("profileName").addEventListener("input", () => {
+  const opt = [...profileSelect.options].find((o) => o.value === activeId);
+  if (opt) opt.textContent = $("profileName").value.trim() || "Unnamed profile";
+});
+
+// --- Undo the last fill on this tab ---
+undoBtn.addEventListener("click", () => {
+  if (activeTabId == null) return;
+  undoBtn.disabled = true;
+  chrome.runtime.sendMessage({ type: "UNDO_TAB", tabId: activeTabId }, (res) => {
+    undoBtn.disabled = false;
+    if (chrome.runtime.lastError || !res) return flash("Couldn't undo. Try again.", true);
+    flash(res.message, !res.ok);
+    if (res.ok) undoBtn.hidden = true;
+  });
 });
 
 $("saveBtn").addEventListener("click", () => {
